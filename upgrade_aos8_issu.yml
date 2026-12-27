@@ -1,0 +1,842 @@
+# Dedicated ISSU (In-Service Software Upgrade) playbook for Core / ToR
+# Virtual Chassis stacks (OS6900, OS6860/E, OS6860N) — chassis-by-chassis hitless upgrade.
+#
+# Usage:
+#   # Final target (e.g. 8.11.162.R01 GA ISSU):
+#   ansible-playbook -i inventory.yml upgrade_aos8_issu.yml --limit sw-core-01 --tags preflight
+#   ansible-playbook -i inventory.yml upgrade_aos8_issu.yml --limit sw-core-01
+#
+#   # Intermediate ISSU hop (e.g. 8.8.56.R02 -> 8.9.94.R04 -> 8.10.102.R01 -> 8.11.162.R01):
+#   ansible-playbook -i inventory.yml upgrade_aos8_issu.yml --limit sw-core-01 -e "target_release_folder=8.9.94_R04_ISSU expected_aos_version=8.9.94.R04 issu_dir=issu_89r4"
+#   ansible-playbook -i inventory.yml upgrade_aos8_issu.yml --limit sw-core-01 -e "target_release_folder=8.10.102_R01_ISSU expected_aos_version=8.10.102.R01 issu_dir=issu_810r1"
+---
+- name: OmniSwitch Core/ToR ISSU Upgrade (OS6900 / OS6860 / OS6860N)
+  hosts: all
+  serial: 1
+  gather_facts: no
+  vars_files:
+    - vars/model_matrix.yml
+  vars:
+    firmware_base_path: "{{ playbook_dir }}/firmware"
+    reports_dir: "{{ playbook_dir }}/reports"
+    snmpv3_ro_user: "{{ lookup('env', 'SNMPV3_RO_USER') | default('snmpv3ro', true) }}"
+    snmpv3_ro_password: "{{ lookup('env', 'SNMPV3_RO_PASSWORD') | default('', true) }}"
+    vc_jump_user: "{{ lookup('env', 'AOS_JUMP_USER') | default('', true) }}"
+    vc_jump_password: "{{ lookup('env', 'AOS_JUMP_PASSWORD') | default('', true) }}"
+    target_release_folder: "8.11.162_R01_ISSU"
+    expected_aos_version: "8.11.162.R01"
+    issu_dir: "issu_811r1"
+    min_free_flash_bytes: 314572800     # 300 MB minimum free space in /flash
+    issu_poll_retries: 60               # 60 x 30s = 30 min max wait for VC ISSU completion
+    issu_poll_delay: 30
+    post_telemetry_delay: 180           # Seconds to wait after ISSU before post-upgrade report
+    restore_working_dir: true           # Restore /flash/working as running directory after certification
+    force_upgrade: false
+    force_stage_fw: false
+    only_when_version_regex: ""
+
+  tasks:
+    # =========================================================
+    # PHASE 1: PRE-FLIGHT ISSU ELIGIBILITY & BASELINES
+    # =========================================================
+    - name: 1a. Collect system, flash, running-directory, ISSU status, VC topology, and modules
+      ale.aos8.aos8_command:
+        commands:
+          - "show system"
+          - "freespace"
+          - "show running-directory"
+          - "show issu status"
+          - "show virtual-chassis topology"
+          - "show module"
+          - "ls /flash"
+          - "show hardware-info"
+          - "show microcode"
+          - "show virtual-chassis vf-link"
+      register: sys_audit
+      tags: [preflight]
+
+    - name: 1a-check. Notice if switch is already on target AOS version
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} is already running {{ expected_aos_version }} — skipping ISSU."
+      when:
+        - expected_aos_version in sys_audit.stdout[0]
+        - not (force_upgrade | bool)
+      tags: [preflight]
+
+    - name: 1a-skip. End play cleanly for already-upgraded switch
+      meta: end_host
+      when:
+        - expected_aos_version in sys_audit.stdout[0]
+        - not (force_upgrade | bool)
+      tags: [preflight]
+
+    - name: 1b. Identify Core/ToR model family (OS6860N, OS6860, OS6900_NONSB, OS6900_SB)
+      set_fact:
+        hw_blob: "{{ sys_audit.stdout[0] ~ '\n' ~ sys_audit.stdout[5] }}"
+        detected_key: >-
+          {%- if override_model_key is defined -%}
+            {{ override_model_key }}
+          {%- else -%}
+            {%- set k = (sys_audit.stdout[0] ~ '\n' ~ sys_audit.stdout[5]) | aos_model_key -%}
+            {{ k if k in ['OS6860', 'OS6860N', 'OS6900_NONSB', 'OS6900_SB'] else 'UNSUPPORTED' }}
+          {%- endif -%}
+        current_aos_version: >-
+          {%- set m = sys_audit.stdout[0] | regex_search('(8\.[0-9]+\.[0-9]+(?:\.[0-9]+)?\.R[0-9]+)', '\\1') -%}
+          {{ m[0] if m else 'UNKNOWN' }}
+        pre_vc_members: >-
+          {{
+            sys_audit.stdout[4] | default('')
+            | regex_findall('(?m)^\s*(\d+)\s+(?:Master|Slave|Idle|PassThrough)\s+Running\+?')
+          }}
+        free_flash_bytes: >-
+          {%- set m = sys_audit.stdout[1] | regex_search('/flash\s+(\d+)\s+bytes free', '\\1') -%}
+          {{ (m[0] if m else 0) | int }}
+        sw_uboot_ver: >-
+          {%- set m = (sys_audit.stdout[7] | default('')) | regex_search('(?i)u-?boot[^\n:]*:\s*([0-9A-Za-z._-]+)', '\\1') -%}
+          {{ m[0] if m else '' }}
+        sw_fpga_ver: >-
+          {%- set m = (sys_audit.stdout[7] | default('')) | regex_search('(?i)fpga[^\n:]*:\s*([0-9A-Za-z._-]+)', '\\1') -%}
+          {{ m[0] if m else '' }}
+        vfl_single_link_chassis: >-
+          {%- set members = sys_audit.stdout[4] | default('') | regex_findall('(?m)^\s*(\d+)\s+(?:Master|Slave|Idle|PassThrough)\s+Running\+?') -%}
+          {%- set bad = [] -%}
+          {%- if (members | length) >= 3 -%}
+            {%- set vfl_text = sys_audit.stdout[9] | default('') -%}
+            {%- for ch in members -%}
+              {%- set up_links = vfl_text | regex_findall('(?m)^ *' ~ ch ~ '/[0-9]+ +Up(?: |$)') -%}
+              {%- if (up_links | length) < 2 -%}
+                {%- set _ = bad.append(ch) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ bad }}
+      tags: [preflight]
+
+    - name: 1b-hop-skip-msg. Notice when intermediate ISSU hop is not needed for current AOS version
+      ansible.builtin.debug:
+        msg: "Skipping hop {{ expected_aos_version }} on {{ inventory_hostname }} (current={{ current_aos_version }} does not match {{ only_when_version_regex }})."
+      when:
+        - (only_when_version_regex | length) > 0
+        - not (current_aos_version is search(only_when_version_regex))
+      tags: [preflight]
+
+    - name: 1b-hop-skip. End play cleanly for unneeded intermediate ISSU hop
+      meta: end_host
+      when:
+        - (only_when_version_regex | length) > 0
+        - not (current_aos_version is search(only_when_version_regex))
+      tags: [preflight]
+
+    - name: 1c. Set firmware paths and check local ISSU package files on control node
+      set_fact:
+        sw_profile: "{{ model_matrix[detected_key] }}"
+        release_dir: "{{ firmware_base_path }}/{{ model_matrix[detected_key].folder }}/{{ target_release_folder }}"
+      when: detected_key in model_matrix
+      tags: [preflight]
+
+    - name: 1c-stat. Verify platform image and issu_version exist locally
+      ansible.builtin.stat:
+        path: "{{ release_dir }}/{{ item }}"
+        checksum_algorithm: sha256
+      loop: "{{ sw_profile.images + ['issu_version'] }}"
+      delegate_to: localhost
+      register: local_issu_files
+      when: detected_key in model_matrix
+      tags: [preflight]
+
+    - name: 1c-stat-sha. Check optional imgsha256sum file locally
+      ansible.builtin.stat:
+        path: "{{ release_dir }}/imgsha256sum"
+      delegate_to: localhost
+      register: local_imgsha_file
+      when: detected_key in model_matrix
+      tags: [preflight]
+
+    - name: 1c-find-extra. Find any U-Boot or FPGA kit files in the ISSU release folder
+      ansible.builtin.find:
+        paths: "{{ release_dir }}"
+        patterns:
+          - "u-boot*.tar.gz"
+          - "fpga_kit*"
+      delegate_to: localhost
+      register: extra_fw_files
+      when: detected_key in model_matrix
+      tags: [preflight]
+
+    - name: 1c-read-ver. Read allowed from_version list from local issu_version file
+      ansible.builtin.slurp:
+        src: "{{ release_dir }}/issu_version"
+      delegate_to: localhost
+      register: local_issu_version_raw
+      when:
+        - detected_key in model_matrix
+        - (local_issu_files.results | selectattr('item', 'equalto', 'issu_version') | map(attribute='stat.exists') | first | default(false))
+      tags: [preflight]
+
+    - name: 1c-pre-certify. Save and certify running config before ISSU if uncertified or unsynchronized
+      ale.aos8.aos8_command:
+        commands:
+          - "write memory flash-synchro"
+          - "copy running certified flash-synchro"
+      when:
+        - "'Running configuration    : WORKING' in (sys_audit.stdout[2] | default(''))"
+        - "'Stale' not in (sys_audit.stdout[8] | default(''))"
+        - "('CERTIFY NEEDED' in (sys_audit.stdout[2] | default(''))) or ('NOT SYNCHRONIZED' in (sys_audit.stdout[2] | default('')))"
+      register: pre_certify_out
+
+    - name: 1c-pre-certify-check. Assert pre-ISSU certify commands returned no errors
+      ansible.builtin.assert:
+        that:
+          - "pre_certify_out is succeeded"
+          - "not ((pre_certify_out.stdout | default([]) | join(' ')) is search('(?i)ERROR:|Invalid'))"
+        fail_msg: "Pre-ISSU certify failed on {{ inventory_hostname }}: {{ pre_certify_out.stdout | default(pre_certify_out.msg | default('')) }}"
+      when: pre_certify_out is defined and (pre_certify_out is not skipped)
+
+    - name: 1c-pre-certify-wait. Brief pause after auto-certify and flash sync
+      ansible.builtin.pause:
+        seconds: 5
+      when: pre_certify_out is defined and (pre_certify_out is not skipped)
+
+    - name: 1c-pre-certify-refresh. Re-check show running-directory after auto-certify
+      ale.aos8.aos8_command:
+        commands:
+          - "show running-directory"
+      when: pre_certify_out is defined and (pre_certify_out is not skipped)
+      register: running_dir_refreshed
+
+    - name: 1d. [ISSU SAFETY GATES] Validate platform, VC health, certified state, and ISSU version compatibility
+      vars:
+        issu_ver_text: "{{ (local_issu_version_raw.content | default('') | b64decode) if (local_issu_version_raw is defined and local_issu_version_raw.content is defined) else '' }}"
+        running_dir_text: "{{ running_dir_refreshed.stdout[0] if (running_dir_refreshed is defined and running_dir_refreshed.stdout is defined and (running_dir_refreshed.stdout | length) > 0) else sys_audit.stdout[2] }}"
+      assert:
+        that:
+          - detected_key in ['OS6860', 'OS6860N', 'OS6900_NONSB', 'OS6900_SB']
+          - local_issu_files.results | map(attribute='stat.exists') | list is all
+          - (pre_vc_members | length) >= 2
+          - "'CERTIFIED' in running_dir_text"
+          - "'SYNCHRONIZED' in running_dir_text"
+          - "'NOT SYNCHRONIZED' not in running_dir_text"
+          - "sys_audit.stdout[3] is search('(?i)not active')"
+          - "current_aos_version in issu_ver_text"
+          - "(free_flash_bytes | int) >= (min_free_flash_bytes | int)"
+          - "('Running configuration    : ' ~ issu_dir) not in running_dir_text"
+          - "(vfl_single_link_chassis | length) == 0"
+        fail_msg: >-
+          ISSU pre-flight gate failed on {{ inventory_hostname }}!
+          model={{ detected_key }}, current_aos={{ current_aos_version }},
+          target={{ expected_aos_version }} ({{ release_dir }}),
+          allowed_from={{ issu_ver_text | trim }},
+          vc_running={{ pre_vc_members | length }}, free_flash={{ free_flash_bytes }},
+          issu_status={{ sys_audit.stdout[3] | trim }},
+          running_dir_status={{ running_dir_text }},
+          vfl_ring_broken_chassis={{ vfl_single_link_chassis }} (for 3+ chassis VC, every chassis must have >=2 Up VFLs to avoid VC split during ISSU).
+          (Note: uncertified/unsynchronized WORKING configs are auto-certified during a full ISSU run without --tags preflight.)
+      tags: [preflight]
+
+    - name: 1e. Collect pre-ISSU Core/ToR baselines (MAC, interfaces, VC topology, LinkAgg, routes)
+      ale.aos8.aos8_command:
+        commands:
+          - "show mac-learning"
+          - "show interfaces status"
+          - "show virtual-chassis topology"
+          - "show linkagg"
+          - "show arp"
+          - "show ip routes"
+      register: pre_core
+      ignore_errors: yes
+      tags: [preflight]
+
+    - name: 1f. Save pre-ISSU baseline snapshot to local disk
+      ansible.builtin.copy:
+        dest: "{{ reports_dir }}/.pre_issu_{{ inventory_hostname }}.json"
+        content: >-
+          {{
+            {
+              "host": inventory_hostname,
+              "model": detected_key,
+              "current_aos": current_aos_version,
+              "target_aos": expected_aos_version,
+              "vc_members": pre_vc_members,
+              "pre_core": pre_core.stdout | default([])
+            } | to_nice_json
+          }}
+        mode: "0644"
+      delegate_to: localhost
+      ignore_errors: yes
+      tags: [preflight]
+
+    - name: 1f-tables. Save pre-ISSU ARP and full routing table to local disk
+      ansible.builtin.copy:
+        dest: "{{ reports_dir }}/{{ inventory_hostname }}_pre_arp_routes.txt"
+        content: |
+          === PRE-ISSU ARP TABLE ({{ inventory_hostname }}) ===
+          {{ pre_core.stdout[4] | default() }}
+
+          === PRE-ISSU FULL ROUTING TABLE ({{ inventory_hostname }}) ===
+          {{ pre_core.stdout[5] | default() }}
+        mode: "0644"
+      delegate_to: localhost
+      ignore_errors: yes
+      tags: [preflight]
+
+    - name: 1g-log. Write 10% ISSU progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 10
+        progress_msg: "ISSU pre-flight passed ({{ detected_key }}, {{ current_aos_version }} -> {{ expected_aos_version }})"
+
+    - name: 1g. Display pre-ISSU summary
+      ansible.builtin.debug:
+        msg:
+          - "ISSU Pre-Flight PASSED for {{ inventory_hostname }}"
+          - "Model family : {{ detected_key }} -> {{ release_dir }}"
+          - "Upgrade path : {{ current_aos_version }} -> {{ expected_aos_version }} (ISSU)"
+          - "VC Members   : {{ pre_vc_members | length }} ({{ pre_vc_members | join(',') }})"
+          - "Free /flash  : {{ (free_flash_bytes | int / 1048576) | round(1) }} MB"
+          - "U-Boot / FPGA: current={{ sw_uboot_ver | default('N/A') }} / {{ sw_fpga_ver | default('N/A') }} | staged_pkgs={{ extra_fw_files.files | default([]) | map(attribute='path') | map('basename') | list }}"
+      tags: [preflight]
+
+    # =========================================================
+    # PHASE 2: STAGE CLEAN ISSU DIRECTORY & VERIFY SHA-256
+    # =========================================================
+    - name: 2a. Backup configuration to /flash/config-recovery
+      ale.aos8.aos8_command:
+        commands:
+          - "configuration backup"
+
+    - name: 2a-local-extra. Calculate local SHA-256 for discovered U-Boot and FPGA files
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        checksum_algorithm: sha256
+      loop: "{{ extra_fw_files.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      delegate_to: localhost
+      register: local_extra_hashes
+      when: (extra_fw_files.files | default([])) | length > 0
+
+    - name: 2a-sw-flash. Query existing SHA-256 keys in /flash
+      ale.aos8.aos8_command:
+        commands:
+          - "image integrity get-key /flash"
+      register: sw_flash_keys
+      ignore_errors: yes
+      when: (extra_fw_files.files | default([])) | length > 0
+
+    - name: 2a-put-extra. Upload U-Boot and FPGA kit files to /flash only if needed (Appendix F Step 2)
+      vars:
+        fname: "{{ item.item.path | basename }}"
+        uboot_norm_ver: >-
+          {%- set p1 = fname | regex_search('u-boot\.([0-9]+\.[0-9]+)\.(R[0-9]+)\.([0-9]+)\.tar\.gz', '\\1', '\\2', '\\3') -%}
+          {{ (p1[0] ~ '.' ~ p1[2] ~ '.' ~ p1[1]) if p1 else '' }}
+        needs_fpga: "{{ fname is match('^fpga_kit') }}"
+        needs_uboot: "{{ (fname is match('^u-boot')) and ((force_stage_fw | bool) or (uboot_norm_ver == '') or (sw_uboot_ver != uboot_norm_ver)) }}"
+      ansible.netcommon.net_put:
+        src: "{{ item.item.path }}"
+        dest: "/flash/{{ fname }}"
+      loop: "{{ local_extra_hashes.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.path | basename }}"
+      when:
+        - (extra_fw_files.files | default([])) | length > 0
+        - "(needs_fpga | bool) or (needs_uboot | bool)"
+        - "item.stat.checksum not in (sw_flash_keys.stdout[0] | default(''))"
+
+    - name: 2a-pre-reset. Reset persistent SSH socket before ISSU FPGA/U-Boot staging
+      meta: reset_connection
+
+    - name: 2a-stage-fpga. Stage discovered FPGA kit with one automatic retry on SSH/staging error
+      block:
+        - name: 2a-stage-fpga-run. Stage discovered FPGA kit on all VC members (no reboot; activates with ISSU)
+          ale.aos8.aos8_command:
+            commands:
+              - "update fpga-cpld cmm all file {{ item.path | basename }}"
+          loop: "{{ extra_fw_files.files | default([]) }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          when: "(item.path | basename) is match('^fpga_kit')"
+          register: fpga_stage_out
+      rescue:
+        - name: 2a-stage-fpga-reset. Reset SSH connection after FPGA staging failure
+          meta: reset_connection
+        - name: 2a-stage-fpga-pause. Brief pause before FPGA staging retry
+          ansible.builtin.pause:
+            seconds: 10
+        - name: 2a-stage-fpga-retry. Retry staging FPGA kit once
+          ale.aos8.aos8_command:
+            commands:
+              - "update fpga-cpld cmm all file {{ item.path | basename }}"
+          loop: "{{ extra_fw_files.files | default([]) }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          when: "(item.path | basename) is match('^fpga_kit')"
+          register: fpga_stage_out
+
+    - name: 2a-fpga-out. Display FPGA staging output across stack members
+      ansible.builtin.debug:
+        msg: "{{ (item.stdout | default([]) | join('\n')).splitlines() }}"
+      loop: "{{ fpga_stage_out.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.path | basename | default('skipped') }}"
+      when: item is not skipped
+
+    - name: 2a-stage-uboot. Stage discovered U-Boot with one automatic retry on SSH/staging error
+      block:
+        - name: 2a-stage-uboot-run. Stage discovered U-Boot on all VC members (no reboot; activates with ISSU)
+          vars:
+            fname: "{{ item.path | basename }}"
+            uboot_norm_ver: >-
+              {%- set p1 = fname | regex_search('u-boot\.([0-9]+\.[0-9]+)\.(R[0-9]+)\.([0-9]+)\.tar\.gz', '\\1', '\\2', '\\3') -%}
+              {{ (p1[0] ~ '.' ~ p1[2] ~ '.' ~ p1[1]) if p1 else '' }}
+          ale.aos8.aos8_command:
+            commands:
+              - "update uboot cmm all file /flash/{{ fname }}"
+          loop: "{{ extra_fw_files.files | default([]) }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          when:
+            - "fname is match('^u-boot')"
+            - "(force_stage_fw | bool) or (uboot_norm_ver == '') or (sw_uboot_ver != uboot_norm_ver)"
+          register: uboot_stage_out
+      rescue:
+        - name: 2a-stage-uboot-reset. Reset SSH connection after U-Boot staging failure
+          meta: reset_connection
+        - name: 2a-stage-uboot-pause. Brief pause before U-Boot staging retry
+          ansible.builtin.pause:
+            seconds: 10
+        - name: 2a-stage-uboot-retry. Retry staging U-Boot once
+          vars:
+            fname: "{{ item.path | basename }}"
+            uboot_norm_ver: >-
+              {%- set p1 = fname | regex_search('u-boot\.([0-9]+\.[0-9]+)\.(R[0-9]+)\.([0-9]+)\.tar\.gz', '\\1', '\\2', '\\3') -%}
+              {{ (p1[0] ~ '.' ~ p1[2] ~ '.' ~ p1[1]) if p1 else '' }}
+          ale.aos8.aos8_command:
+            commands:
+              - "update uboot cmm all file /flash/{{ fname }}"
+          loop: "{{ extra_fw_files.files | default([]) }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          when:
+            - "fname is match('^u-boot')"
+            - "(force_stage_fw | bool) or (uboot_norm_ver == '') or (sw_uboot_ver != uboot_norm_ver)"
+          register: uboot_stage_out
+
+    - name: 2a-uboot-out. Display U-Boot staging output across stack members
+      ansible.builtin.debug:
+        msg: "{{ (item.stdout | default([]) | join('\n')).splitlines() }}"
+      loop: "{{ uboot_stage_out.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.path | basename | default('skipped') }}"
+      when: item is not skipped
+
+    - name: 2b-preclean. Clean stale /flash/{{ issu_dir }} on Master and all Slave chassis (Appendix F Steps 4-7)
+      ansible.builtin.command:
+        cmd: >-
+          {{ ansible_playbook_python | default('python3') }}
+          {{ playbook_dir }}/scripts/vc_clean_dir.py
+          --host {{ ansible_host }}
+          --user {{ ansible_user }}
+          --dir {{ issu_dir }}
+          --scan-all-issu
+          --jump-user "{{ vc_jump_user }}"
+      environment:
+        AOS_PASSWORD: "{{ ansible_password }}"
+        AOS_JUMP_PASSWORD: "{{ vc_jump_password }}"
+      delegate_to: localhost
+      register: pre_vc_clean
+      ignore_errors: yes
+      no_log: true
+
+    - name: 2b-preclean-out. Show pre-ISSU VC directory cleanup summary
+      ansible.builtin.debug:
+        msg: "{{ pre_vc_clean.stdout_lines | default(['Pre-clean skipped or failed']) }}"
+
+    - name: 2b. Create clean /flash/{{ issu_dir }} on Master and copy running *.cfg files
+      ale.aos8.aos8_command:
+        commands:
+          - "mkdir /flash/{{ issu_dir }}"
+          - "cp /flash/working/*.cfg /flash/{{ issu_dir }}"
+
+    - name: 2c. Upload image file(s) and issu_version to /flash/{{ issu_dir }}
+      ansible.netcommon.net_put:
+        src: "{{ release_dir }}/{{ item }}"
+        dest: "/flash/{{ issu_dir }}/{{ item }}"
+      loop: "{{ sw_profile.images + ['issu_version'] }}"
+
+    - name: 2c-sha. Upload imgsha256sum to /flash/{{ issu_dir }} if present
+      ansible.netcommon.net_put:
+        src: "{{ release_dir }}/imgsha256sum"
+        dest: "/flash/{{ issu_dir }}/imgsha256sum"
+      when: local_imgsha_file.stat.exists | default(false)
+
+    - name: 2d. Reset SSH socket after large SFTP upload
+      meta: reset_connection
+
+    - name: 2e. Verify switch SHA-256 of image file(s) and directory contents in /flash/{{ issu_dir }}
+      ale.aos8.aos8_command:
+        commands:
+          - "image integrity get-key /flash/{{ issu_dir }}"
+          - "ls /flash/{{ issu_dir }}"
+      register: switch_issu_check
+
+    - name: 2f. Assert image SHA-256 matches local file and issu_version + vcboot.cfg are present
+      vars:
+        img_name: "{{ sw_profile.images[0] }}"
+        expected_img_sha: >-
+          {{
+            local_issu_files.results
+            | selectattr('item', 'equalto', img_name)
+            | map(attribute='stat.checksum')
+            | first
+          }}
+      assert:
+        that:
+          - "expected_img_sha in switch_issu_check.stdout[0]"
+          - "'issu_version' in switch_issu_check.stdout[1]"
+          - "'vcboot.cfg' in switch_issu_check.stdout[1]"
+        fail_msg: >-
+          ISSU staging verification failed on {{ inventory_hostname }}!
+          Expected {{ img_name }} SHA-256: {{ expected_img_sha }}
+          Dir listing: {{ switch_issu_check.stdout[1] }}
+
+    - name: 2f-log. Write 35% ISSU progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 35
+        progress_msg: "ISSU package staged on VC and SHA-256 verified"
+
+    # =========================================================
+    # PHASE 3: EXECUTE ISSU & POLL UNTIL ALL VC CHASSIS [L8] READY
+    # =========================================================
+    - name: 3a. Initiate ISSU from /flash/{{ issu_dir }}
+      block:
+        - name: 3a-cmd. Run issu from {{ issu_dir }} and confirm (y)
+          ale.aos8.aos8_command:
+            commands:
+              - command: "issu from {{ issu_dir }}"
+                prompt: "Are you sure you want an In Service System Upgrade"
+                answer: "y"
+          vars:
+            ansible_command_timeout: 60
+      rescue:
+        - name: 3a-note. ISSU initiated (SSH disconnected or timed out as expected)
+          ansible.builtin.debug:
+            msg: "ISSU initiated on {{ inventory_hostname }}; waiting for chassis-by-chassis rollout."
+
+    - name: 3a-log. Write 50% ISSU progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 50
+        progress_msg: "ISSU initiated from /flash/{{ issu_dir }}; polling chassis readiness"
+
+    - name: 3b. Initial pause before polling ISSU status (allow Slave 2 reload to start)
+      ansible.builtin.pause:
+        seconds: 90
+
+    - name: 3c. Reset persistent SSH socket before ISSU polling
+      meta: reset_connection
+
+    - name: 3c-reset-flag. Reset issu_complete fact for this hop
+      ansible.builtin.set_fact:
+        issu_complete: false
+        partial_fail_streak: 0
+        issu_last_lines: []
+
+    - name: 3d. Poll live ISSU progress until all VC chassis are Running + System Ready (Yes)
+      ansible.builtin.include_tasks: tasks/issu_poll_step.yml
+      loop: "{{ range(1, (issu_poll_retries | int) + 1) | list }}"
+      loop_control:
+        loop_var: poll_idx
+
+    - name: 3e. Abort if ISSU did not complete with all VC members Ready
+      assert:
+        that:
+          - issu_complete | default(false) | bool
+        fail_msg: "ISSU timed out on {{ inventory_hostname }}! Last status: {{ (issu_last_lines | default(['unknown']) | join(' | ')) }}"
+
+    - name: 3e-log. Write 75% ISSU progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 75
+        progress_msg: "All VC chassis Ready on {{ expected_aos_version }}"
+
+    # =========================================================
+    # PHASE 4: VERIFY, CERTIFY, RESTORE WORKING DIR & REPORT
+    # =========================================================
+    - name: 4a. Verify target AOS version is running across VC
+      ale.aos8.aos8_command:
+        commands:
+          - "show microcode"
+      register: microcode_out
+
+    - name: 4b. Assert target AOS version {{ expected_aos_version }} is active
+      assert:
+        that:
+          - "expected_aos_version in microcode_out.stdout[0]"
+        fail_msg: "ISSU verification failed on {{ inventory_hostname }}: {{ microcode_out.stdout[0] }}"
+
+    - name: 4c. Certify running directory and sync flash across all VC chassis
+      ale.aos8.aos8_command:
+        commands:
+          - "copy running certified flash-synchro"
+      register: cert_cmd_out
+      retries: 3
+      delay: 15
+      until: cert_cmd_out is succeeded
+
+    - name: 4c-cmd-check. Assert ISSU certify command returned no errors
+      ansible.builtin.assert:
+        that:
+          - "cert_cmd_out is succeeded"
+          - "not ((cert_cmd_out.stdout | default([]) | join(' ')) is search('(?i)ERROR:|Invalid'))"
+        fail_msg: "ISSU certify command failed on {{ inventory_hostname }}: {{ cert_cmd_out.stdout | default(cert_cmd_out.msg | default('')) }}"
+
+    - name: 4c-wait. Brief pause for certification and flash sync to settle
+      ansible.builtin.pause:
+        seconds: 15
+
+    - name: 4d. Check running-directory is CERTIFIED and SYNCHRONIZED
+      ale.aos8.aos8_command:
+        commands:
+          - "show running-directory"
+      register: cert_out
+      retries: 8
+      delay: 15
+      until:
+        - cert_out is succeeded
+        - "'CERTIFIED' in cert_out.stdout[0]"
+        - "'SYNCHRONIZED' in cert_out.stdout[0]"
+
+    - name: 4e. Restore /flash/working as running directory (Appendix F Step 13)
+      ale.aos8.aos8_command:
+        commands:
+          - "copy certified working make-running-directory"
+          - "show running-directory"
+      register: restore_dir_out
+      when: restore_working_dir | bool
+      retries: 3
+      delay: 10
+      until:
+        - restore_dir_out is succeeded
+        - "'CERTIFIED' in restore_dir_out.stdout[1]"
+        - "'SYNCHRONIZED' in restore_dir_out.stdout[1]"
+
+    - name: 4e-restore-check. Assert running-directory restore returned no errors
+      ansible.builtin.assert:
+        that:
+          - "restore_dir_out is succeeded"
+          - "not ((restore_dir_out.stdout | default([]) | join(' ')) is search('(?i)ERROR:|Invalid'))"
+        fail_msg: "ISSU working-directory restore failed on {{ inventory_hostname }}: {{ restore_dir_out.stdout | default(restore_dir_out.msg | default('')) }}"
+      when: restore_working_dir | bool
+
+    - name: 4e-cleanup. Remove staged U-Boot and FPGA kit files from /flash
+      ale.aos8.aos8_command:
+        commands:
+          - "rm /flash/{{ item.path | basename }}"
+      loop: "{{ extra_fw_files.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      when: (extra_fw_files.files | default([])) | length > 0
+      ignore_errors: yes
+
+    - name: 4e-clean-issu. Remove /flash/{{ issu_dir }} from Master and all Slave chassis
+      ansible.builtin.command:
+        cmd: >-
+          {{ ansible_playbook_python | default('python3') }}
+          {{ playbook_dir }}/scripts/vc_clean_dir.py
+          --host {{ ansible_host }}
+          --user {{ ansible_user }}
+          --dir {{ issu_dir }}
+          --scan-all-issu
+          --jump-user "{{ vc_jump_user }}"
+      environment:
+        AOS_PASSWORD: "{{ ansible_password }}"
+        AOS_JUMP_PASSWORD: "{{ vc_jump_password }}"
+      delegate_to: localhost
+      register: post_vc_clean
+      when: restore_working_dir | bool
+      ignore_errors: yes
+      no_log: true
+
+    - name: 4e-clean-issu-out. Show post-ISSU VC directory cleanup summary
+      ansible.builtin.debug:
+        msg: "{{ post_vc_clean.stdout_lines | default(['Post-clean skipped']) }}"
+      when: restore_working_dir | bool
+
+    - name: 4e-final-sync. Save and re-certify running configuration on WORKING across all VC chassis
+      ale.aos8.aos8_command:
+        commands:
+          - "write memory flash-synchro"
+          - "copy running certified flash-synchro"
+      register: final_sync_cmd
+      retries: 3
+      delay: 15
+      until: final_sync_cmd is succeeded
+
+    - name: 4e-final-sync-check. Assert final ISSU save/certify commands returned no errors
+      ansible.builtin.assert:
+        that:
+          - "final_sync_cmd is succeeded"
+          - "not ((final_sync_cmd.stdout | default([]) | join(' ')) is search('(?i)ERROR:|Invalid'))"
+        fail_msg: "Final ISSU save/certify failed on {{ inventory_hostname }}: {{ final_sync_cmd.stdout | default(final_sync_cmd.msg | default('')) }}"
+
+    - name: 4e-final-log. Write 95% ISSU progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 95
+        progress_msg: "Certified & synchronized on WORKING; collecting post-ISSU report"
+
+    - name: 4e-final-verify. Verify WORKING is CERTIFIED and both Flash & Running Config are SYNCHRONIZED
+      ale.aos8.aos8_command:
+        commands:
+          - "show running-directory"
+      register: final_dir_out
+      retries: 6
+      delay: 10
+      until:
+        - final_dir_out is succeeded
+        - "'CERTIFIED' in final_dir_out.stdout[0]"
+        - "'NOT SYNCHRONIZED' not in final_dir_out.stdout[0]"
+
+    - name: 4f. Wait for network convergence and telemetry to settle
+      ansible.builtin.pause:
+        seconds: "{{ post_telemetry_delay | int }}"
+      when: (post_telemetry_delay | int) > 0
+
+    - name: 4g. Reset persistent SSH socket after settle pause
+      meta: reset_connection
+
+    - name: 4h-snmp-pre. Check SNMPv3 reachability with snmpwalk
+      ansible.builtin.command:
+        cmd: >
+          snmpwalk -v3 -l authPriv -u {{ snmpv3_ro_user }} -a MD5 -A "{{ snmpv3_ro_password }}" -x DES -X "{{ snmpv3_ro_password }}"
+          -t 3 -r 1 {{ ansible_host }} 1.3.6.1.2.1.1.1.0
+      delegate_to: localhost
+      register: snmp_pre_walk
+      failed_when: false
+      changed_when: false
+      ignore_errors: yes
+      no_log: true
+      when: (snmpv3_ro_password | length) > 0
+
+    - name: 4i. Collect post-ISSU baselines (MAC, interfaces, VC topology, LinkAgg, routes)
+      ale.aos8.aos8_command:
+        commands:
+          - "show mac-learning"
+          - "show interfaces status"
+          - "show virtual-chassis topology"
+          - "show linkagg"
+          - "show arp"
+          - "show ip routes"
+      register: post_core
+      ignore_errors: yes
+
+    - name: 4j-build. Build Before vs. After Core/ToR ISSU report
+      vars:
+        pre_vc: "{{ (pre_core.stdout[2] | default('')) | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running\\+?') }}"
+        post_vc: "{{ (post_core.stdout[2] | default('')) | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running\\+?') }}"
+        pre_mac_m: "{{ (pre_core.stdout[0] | default('')) | regex_search('Total number of Valid MAC addresses above\\s*=\\s*(\\d+)', '\\1') }}"
+        post_mac_m: "{{ (post_core.stdout[0] | default('')) | regex_search('Total number of Valid MAC addresses above\\s*=\\s*(\\d+)', '\\1') }}"
+        pre_mac_cnt: "{{ pre_mac_m[0] if pre_mac_m else 'N/A' }}"
+        post_mac_cnt: "{{ post_mac_m[0] if post_mac_m else 'N/A' }}"
+        pre_if_rows: "{{ (pre_core.stdout[1] | default('')) | regex_findall('(?m)^\\s*(\\d+/\\d+/\\S+)\\s+(?:en|dis)\\s+(?:en|dis)\\s+(\\S+)') }}"
+        post_if_rows: "{{ (post_core.stdout[1] | default('')) | regex_findall('(?m)^\\s*(\\d+/\\d+/\\S+)\\s+(?:en|dis)\\s+(?:en|dis)\\s+(\\S+)') }}"
+        pre_ports_up: "{{ pre_if_rows | rejectattr(1, 'equalto', '-') | map(attribute=0) | list }}"
+        post_ports_up: "{{ post_if_rows | rejectattr(1, 'equalto', '-') | map(attribute=0) | list }}"
+        ports_went_down: "{{ pre_ports_up | difference(post_ports_up) }}"
+        ports_came_up: "{{ post_ports_up | difference(pre_ports_up) }}"
+        pre_lag_up: "{{ (pre_core.stdout[3] | default('')) | regex_findall('(?m)^\\s*\\d+\\s+\\S+\\s+\\d+\\s+\\d+\\s+\\S+\\s+UP\\b') | length }}"
+        post_lag_up: "{{ (post_core.stdout[3] | default('')) | regex_findall('(?m)^\\s*\\d+\\s+\\S+\\s+\\d+\\s+\\d+\\s+\\S+\\s+UP\\b') | length }}"
+        pre_arp_m: "{{ (pre_core.stdout[4] | default('')) | regex_search('Total\\s+(\\d+)\\s+arp entries', '\\1') }}"
+        post_arp_m: "{{ (post_core.stdout[4] | default('')) | regex_search('Total\\s+(\\d+)\\s+arp entries', '\\1') }}"
+        pre_arp_cnt: "{{ pre_arp_m[0] if pre_arp_m else 'N/A' }}"
+        post_arp_cnt: "{{ post_arp_m[0] if post_arp_m else 'N/A' }}"
+        pre_routes_m: "{{ (pre_core.stdout[5] | default('')) | regex_search('Total\\s+(\\d+)\\s+routes', '\\1') }}"
+        post_routes_m: "{{ (post_core.stdout[5] | default('')) | regex_search('Total\\s+(\\d+)\\s+routes', '\\1') }}"
+        pre_routes: "{{ pre_routes_m[0] if pre_routes_m else 'N/A' }}"
+        post_routes: "{{ post_routes_m[0] if post_routes_m else 'N/A' }}"
+        pre_route_rows: "{{ (pre_core.stdout[5] | default('')) | regex_findall('(?m)^\\s*[+*]?\\s*(\\d+\\.\\d+\\.\\d+\\.\\d+/\\d+)\\s+(\\S+)\\s+\\S+.*\\s+(\\S+)\\s*$') }}"
+        post_route_rows: "{{ (post_core.stdout[5] | default('')) | regex_findall('(?m)^\\s*[+*]?\\s*(\\d+\\.\\d+\\.\\d+\\.\\d+/\\d+)\\s+(\\S+)\\s+\\S+.*\\s+(\\S+)\\s*$') }}"
+        pre_route_lines: "{{ pre_route_rows | map('join', ' -> ') | list }}"
+        post_route_lines: "{{ post_route_rows | map('join', ' -> ') | list }}"
+        routes_missing: "{{ pre_route_lines | difference(post_route_lines) }}"
+        routes_added: "{{ post_route_lines | difference(pre_route_lines) }}"
+      ansible.builtin.set_fact:
+        issu_report_lines: >-
+          {{
+            [
+              '========================================================================',
+              'BEFORE VS. AFTER ISSU REPORT: ' ~ inventory_hostname ~ ' (' ~ current_aos_version ~ ' -> ' ~ expected_aos_version ~ ')',
+              '========================================================================',
+              'VC Members    : Before = ' ~ (pre_vc | length) ~ ' (' ~ (pre_vc | join(',')) ~ ') | After = ' ~ (post_vc | length) ~ ' (' ~ (post_vc | join(',')) ~ ')',
+              'LinkAggs UP   : Before = ' ~ pre_lag_up ~ ' | After = ' ~ post_lag_up,
+              'IP Routes     : Before = ' ~ pre_routes ~ ' | After = ' ~ post_routes,
+              'Interfaces    : Before UP = ' ~ (pre_ports_up | length) ~ ' | After UP = ' ~ (post_ports_up | length),
+              'ARP Entries   : Before = ' ~ pre_arp_cnt ~ ' | After = ' ~ post_arp_cnt,
+              'MAC Addresses : Before = ' ~ pre_mac_cnt ~ ' | After = ' ~ post_mac_cnt,
+              'SNMPv3 Check  : ' ~ ('OK' if (snmp_pre_walk.rc | default(1) == 0) else 'FAILED (rc=' ~ (snmp_pre_walk.rc | default('?')) ~ ')'),
+              '------------------------------------------------------------------------',
+              'DIFF - PORTS DOWN AFTER ISSU (' ~ (ports_went_down | length) ~ '):'
+            ]
+            + (([ '  (none)' ] if (ports_went_down | length == 0) else (ports_went_down | map('regex_replace', '^', '  - ') | list)))
+            + [
+              'DIFF - PORTS UP AFTER ISSU (' ~ (ports_came_up | length) ~ '):'
+            ]
+            + (([ '  (none)' ] if (ports_came_up | length == 0) else (ports_came_up | map('regex_replace', '^', '  + ') | list)))
+            + [
+              '------------------------------------------------------------------------',
+              'DIFF - ROUTES MISSING AFTER ISSU (' ~ (routes_missing | length) ~ '):'
+            ]
+            + (([ '  (none)' ] if (routes_missing | length == 0) else (routes_missing | map('regex_replace', '^', '  - ') | list)))
+            + [
+              'DIFF - ROUTES NEW AFTER ISSU (' ~ (routes_added | length) ~ '):'
+            ]
+            + (([ '  (none)' ] if (routes_added | length == 0) else (routes_added | map('regex_replace', '^', '  + ') | list)))
+            + [
+              '========================================================================'
+            ]
+          }}
+      ignore_errors: yes
+
+    - name: 4j. Print Before vs. After ISSU report
+      ansible.builtin.debug:
+        msg: "{{ issu_report_lines | default(['Report generation failed']) }}"
+      ignore_errors: yes
+
+    - name: 4k. Save Before vs. After ISSU report to local disk
+      ansible.builtin.copy:
+        dest: "{{ reports_dir }}/{{ inventory_hostname }}_issu.txt"
+        content: "{{ ((issu_report_lines | default([])) | join('\n')) ~ '\n' }}"
+        mode: "0644"
+      delegate_to: localhost
+      ignore_errors: yes
+
+    - name: 4l-log. Write 100% ISSU progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 100
+        progress_msg: "ISSU complete on {{ expected_aos_version }}; report saved"
+
+    - name: 4n-batch-summary. Generate compact summary for this serial batch
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ playbook_dir }}/scripts/summarize_reports.py"
+          - --reports-dir
+          - "{{ reports_dir }}"
+          - --hosts
+          - "{{ ansible_play_batch | join(',') }}"
+          - --title
+          - "SERIAL BATCH SUMMARY ({{ ansible_play_batch | length }} hosts)"
+          - --no-details
+      delegate_to: localhost
+      register: batch_summary_out
+      changed_when: false
+      run_once: true
+      ignore_errors: yes
+
+    - name: 4n-batch-summary-out. Display batch summary
+      ansible.builtin.debug:
+        msg: "{{ batch_summary_out.stdout_lines | default(['Batch summary unavailable']) }}"
+      run_once: true
+      ignore_errors: yes

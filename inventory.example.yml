@@ -1,0 +1,22 @@
+# Example Ansible inventory for ALE OmniSwitch AOS 8
+# (OS6360 / OS6560 / OS6860 / OS6860N / OS6900)
+# Copy to inventory.yml (ignored by git) and replace with your switches.
+# Passwords should be stored in Ansible Vault or exported via AOS_PASSWORD.
+---
+all:
+  vars:
+    ansible_connection: ansible.netcommon.network_cli
+    ansible_network_os: ale.aos8.aos8
+    ansible_user: netadmin
+    ansible_password: "{{ lookup('env', 'AOS_PASSWORD') }}"
+  children:
+    aos8_leaves:
+      hosts:
+        sw-edge-01:
+          ansible_host: 198.51.100.11
+        sw-edge-02:
+          ansible_host: 198.51.100.12
+    aos8_core_vc:
+      hosts:
+        sw-core-01:
+          ansible_host: 198.51.100.10

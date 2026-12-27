@@ -1,0 +1,1254 @@
+# OmniSwitch AOS 8 Fleet Pre-Flight Audit & Upgrade Playbook
+# Supports OS6360 / OS6560 / OS6860 / OS6860N / OS6900
+---
+- name: OmniSwitch Fleet Pre-Flight Audit & Upgrade (AOS 8)
+  hosts: all
+  serial: 10
+  gather_facts: no
+  vars_files:
+    - vars/model_matrix.yml
+  vars:
+    firmware_base_path: "{{ playbook_dir }}/firmware"
+    reports_dir: "{{ playbook_dir }}/reports"
+    target_release_folder: "8.11.208_R01"
+    expected_aos_version: "8.11.208.R01"
+    rollback_timeout: 15              # Minutes (0-15 max allowed by AOS reload command)
+    post_boot_delay: 30               # Seconds to wait after port 22 opens before Phase 4 checks/certify
+    post_telemetry_delay: 180         # Seconds to wait for PoE, NAC/UNP, and MACs to settle
+    min_free_flash_bytes: 262144000   # 250 MB minimum free space in /flash
+    auto_cleanup_flash: true          # Delete old *.log, *.tar, and /flash/pmd files if flash is low
+    clean_stale_usertable: false      # Set true to delete stale /flash/system/userTable11 left by an earlier 8.11 rollback
+    allow_default_password: false     # Set true to bypass the AOS 8.10R04+/8.11 default admin/switch lockout gate
+    force_stage_fw: false             # Set true to force upload & stage FPGA/U-Boot even if installed
+    include_full_tables: false        # Set true to include full Before/After MAC & UNP tables
+    auto_fix_silent_unp: false        # Optional: auto-apply UNP direction in on missing MAC-auth ports (excluded for OS6900)
+    ping_silent_devices: false        # Optional: ping pre-upgrade IPs of silent ports after direction in
+    snmpv3_ro_user: "{{ lookup('env', 'SNMPV3_RO_USER') | default('snmpv3ro', true) }}"
+    snmpv3_ro_password: "{{ lookup('env', 'SNMPV3_RO_PASSWORD') | default('', true) }}"
+    snmpv3_rw_user: "{{ lookup('env', 'SNMPV3_RW_USER') | default('snmpv3rw', true) }}"
+    snmpv3_rw_password: "{{ lookup('env', 'SNMPV3_RW_PASSWORD') | default('', true) }}"
+
+  tasks:
+    # =========================================================
+    # PHASE 1: PRE-FLIGHT AUDIT, SAFETY GATES & PRE-TELEMETRY
+    # =========================================================
+    - name: 1a. Collect system, hardware, flash, AAA mode, and config snapshot
+      ale.aos8.aos8_command:
+        commands:
+          - "show system"
+          - "show hardware-info"
+          - "freespace"
+          - "show aaa switch-access mode"
+          - "show configuration snapshot"
+          - "show running-directory"
+          - "show reload"
+          - "show microcode"
+          - "ls /flash/system"
+      register: sys_audit
+      tags: [preflight]
+
+    - name: 1a-check. Notice if switch is already on target AOS version
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} is already running {{ expected_aos_version }} — skipping upgrade."
+      when:
+        - expected_aos_version in sys_audit.stdout[0]
+        - not (force_upgrade | default(false) | bool)
+      tags: [preflight]
+
+    - name: 1a-skip. End play cleanly for already-upgraded switch
+      meta: end_host
+      when:
+        - expected_aos_version in sys_audit.stdout[0]
+        - not (force_upgrade | default(false) | bool)
+      tags: [preflight]
+
+    - name: 1b. Identify switch model family
+      set_fact:
+        detected_key: >-
+          {%- if override_model_key is defined -%}
+            {{ override_model_key }}
+          {%- else -%}
+            {{ sys_audit.stdout[0] | aos_model_key }}
+          {%- endif -%}
+      tags: [preflight]
+
+    - name: 1c. Abort if switch model is unrecognized or rollback_timeout is out of range
+      assert:
+        that:
+          - detected_key in model_matrix
+          - (rollback_timeout | int) >= 0
+          - (rollback_timeout | int) <= 15
+        fail_msg: >-
+          Pre-flight check failed on {{ inventory_hostname }}:
+          detected_key={{ detected_key }}, rollback_timeout={{ rollback_timeout }} (must be 0-15).
+      tags: [preflight]
+
+    - name: 1d. Set firmware path and evaluate safety gates
+      set_fact:
+        sw_profile: "{{ model_matrix[detected_key] }}"
+        release_dir: "{{ firmware_base_path }}/{{ model_matrix[detected_key].folder }}/{{ target_release_folder }}"
+        has_evb_config: "{{ (sys_audit.stdout[4] is search('(?m)^\\s*evb\\b')) | bool }}"
+        is_pre_86r2: "{{ (sys_audit.stdout[0] is search('8\\.([1-5]\\.|6\\.[0-9]+\\.R01)')) | bool }}"
+        is_enhanced_mode: "{{ (sys_audit.stdout[3] is search('(?i)enhanced')) | bool }}"
+        free_flash_bytes: >-
+          {%- set m = sys_audit.stdout[2] | regex_search('/flash\\s+(\\d+)\\s+bytes free', '\\1') -%}
+          {{ (m[0] if m else 0) | int }}
+        # Requires 8.10.37.R04+ (explicitly .R04) or 8.11.x for Secure Boot support
+        uboot_is_old: >-
+          {{
+            (model_matrix[detected_key].uboot_check | bool) and
+            not (sys_audit.stdout[1] is search('8\\.(10\\.(3[7-9]|[4-9][0-9]|[1-9][0-9]{2})\\.R04|11\\.)'))
+          }}
+      tags: [preflight]
+
+    - name: 1d-fw-versions. Extract current U-Boot and FPGA versions across ALL chassis from show hardware-info
+      set_fact:
+        sw_uboot_vers: "{{ sys_audit.stdout[1] | regex_findall('(?i)u-?boot[^\\n:]*:\\s*([0-9A-Za-z._-]+)') | unique | list }}"
+        sw_fpga_vers: "{{ sys_audit.stdout[1] | regex_findall('(?i)fpga\\s+version[^\\n:]*:\\s*([0-9A-Za-z._-]+)') | unique | list }}"
+        sw_uboot_ver: "{{ sys_audit.stdout[1] | regex_findall('(?i)u-?boot[^\\n:]*:\\s*([0-9A-Za-z._-]+)') | unique | join(', ') }}"
+        sw_fpga_ver: "{{ sys_audit.stdout[1] | regex_findall('(?i)fpga\\s+version[^\\n:]*:\\s*([0-9A-Za-z._-]+)') | unique | join(', ') }}"
+      tags: [preflight]
+
+    - name: 1d-uboot-warning. Warn when ANY chassis U-Boot update may cause first-reload rollback to certified
+      vars:
+        uboot_norm: "{{ sw_profile.uboot_file | default('') | regex_search('u-boot\\.([0-9]+\\.[0-9]+)\\.(R[0-9]+)\\.([0-9]+)\\.tar\\.gz', '\\1', '\\2', '\\3') }}"
+        uboot_m: "{{ sw_profile.uboot_file | default('') | regex_search('u-boot\\.(.+?)\\.tar\\.gz', '\\1') }}"
+        uboot_target_ver: "{{ (uboot_norm[0] ~ '.' ~ uboot_norm[2] ~ '.' ~ uboot_norm[1]) if uboot_norm else (uboot_m[0] if uboot_m else '') }}"
+        uboot_mismatch_vers: "{{ sw_uboot_vers | default([]) | reject('equalto', uboot_target_ver) | list }}"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING on {{ inventory_hostname }}: U-Boot across chassis [{{ sw_uboot_ver | default('unknown') }}] -> {{ uboot_target_ver }}
+          (mismatch/outdated: {{ uboot_mismatch_vers | join(', ') }}) will be staged on ALL chassis.
+          The first reload after U-Boot activation can return to the old certified image;
+          if task 4f detects a rollback, re-run the same playbook command to complete the upgrade.
+      when:
+        - "sw_profile.uboot_check | bool"
+        - "(uboot_target_ver | length) > 0"
+        - "((sw_uboot_vers | default([]) | length) == 0) or ((uboot_mismatch_vers | length) > 0)"
+      tags: [preflight]
+
+    - name: 1e. Verify local AOS image(s) and imgsha256sum exist on control node
+      ansible.builtin.stat:
+        path: "{{ release_dir }}/{{ item }}"
+      loop: "{{ sw_profile.images + ['imgsha256sum'] }}"
+      delegate_to: localhost
+      register: local_files
+      tags: [preflight]
+
+    - name: 1f. Find any U-Boot or FPGA kit files in the model release folder
+      ansible.builtin.find:
+        paths: "{{ release_dir }}"
+        patterns:
+          - "u-boot*.tar.gz"
+          - "fpga_kit*"
+      delegate_to: localhost
+      register: extra_fw_files
+      tags: [preflight]
+
+    - name: 1g. [GATE 0] Halt if local firmware folder is missing required files
+      assert:
+        that:
+          - local_files.results | map(attribute='stat.exists') | list is all
+        fail_msg: "Missing firmware file(s) in {{ release_dir }} on control node!"
+      tags: [preflight]
+
+    - name: 1h. [GATE 1] Halt if EVB is configured (removed in 8.5R4)
+      assert:
+        that:
+          - not (has_evb_config | bool)
+        fail_msg: "BLOCKER on {{ inventory_hostname }}: Active EVB configuration detected."
+      tags: [preflight]
+
+    - name: 1i. [GATE 2] Halt if pre-8.6R2 switch is in ASA Enhanced Mode
+      assert:
+        that:
+          - not ((is_pre_86r2 | bool) and (is_enhanced_mode | bool))
+        fail_msg: "BLOCKER on {{ inventory_hostname }}: Pre-8.6R2 switch is in ASA Enhanced Mode."
+      tags: [preflight]
+
+    - name: 1j. Cleanup old *.log, *.tar, and /flash/pmd files if free flash space is low
+      ale.aos8.aos8_command:
+        commands:
+          - "rm /flash/*.log"
+          - "rm /flash/*.tar"
+          - "rm /flash/pmd/*.*"
+          - "rm /flash/pmd/work/*.*"
+          - "freespace"
+      register: flash_cleanup
+      when:
+        - auto_cleanup_flash | bool
+        - (free_flash_bytes | int) < (min_free_flash_bytes | int)
+      ignore_errors: yes
+      tags: [preflight]
+
+    - name: 1k. Refresh free_flash_bytes after cleanup
+      set_fact:
+        free_flash_bytes: >-
+          {%- set m = flash_cleanup.stdout[-1] | regex_search('/flash\\s+(\\d+)\\s+bytes free', '\\1') -%}
+          {{ (m[0] if m else free_flash_bytes) | int }}
+      when: flash_cleanup is changed
+      tags: [preflight]
+
+    - name: 1l. [GATE 3] Halt if /flash has insufficient free space
+      assert:
+        that:
+          - (free_flash_bytes | int) >= (min_free_flash_bytes | int)
+        fail_msg: "BLOCKER on {{ inventory_hostname }}: Only {{ free_flash_bytes }} bytes free in /flash."
+      tags: [preflight]
+
+    - name: 1m. [GATE 4] Halt if old U-Boot detected and no u-boot*.tar.gz is in release folder
+      assert:
+        that:
+          - >-
+            not (uboot_is_old | bool) or
+            (extra_fw_files.files | map(attribute='path') | map('basename') | select('match', '^u-boot') | list | length > 0)
+        fail_msg: "BLOCKER on {{ inventory_hostname }} ({{ detected_key }}): U-Boot is older than 8.10.37.R04 and no u-boot*.tar.gz was found in {{ release_dir }}."
+      tags: [preflight]
+
+    - name: 1m-pw-gate. [GATE 5] Halt if upgrading to AOS 8.10R04+/8.11 with factory admin/switch
+      assert:
+        that:
+          - >-
+            (allow_default_password | bool) or
+            not ((ansible_user | default('') | lower) == 'admin' and (ansible_password | default('')) == 'switch')
+        fail_msg: >-
+          BLOCKER on {{ inventory_hostname }}: AOS 8.10R04+/8.11 expires factory admin/switch on boot and blocks SSH.
+          Create a non-default read-write user first and re-run with that account.
+      when: expected_aos_version is search('^8\\.(11\\.|10\\.\\d+\\.R0?[4-9])')
+      tags: [preflight]
+
+    - name: 1m-ut11-check. Check for stale /flash/system/userTable11 on pre-8.11 switches
+      set_fact:
+        has_stale_usertable11: >-
+          {{
+            (expected_aos_version is search('^8\\.11\\.')) and
+            not (sys_audit.stdout[0] is search('8\\.11\\.')) and
+            ((sys_audit.stdout[8] | default('')) is search('\\buserTable11\\b'))
+          }}
+      tags: [preflight]
+
+    - name: 1m-ut11-gate. [GATE 6] Halt if stale /flash/system/userTable11 is present without clean_stale_usertable=true
+      assert:
+        that:
+          - not (has_stale_usertable11 | bool) or (clean_stale_usertable | bool)
+        fail_msg: >-
+          BLOCKER on {{ inventory_hostname }}: Stale /flash/system/userTable11 found on a pre-8.11 switch
+          (typically left behind after an earlier 8.11 rollback). Pass -e "clean_stale_usertable=true"
+          or remove /flash/system/userTable11 manually so 8.11 migrates the current user table.
+      tags: [preflight]
+
+    - name: 1m-ut11-clean. Remove stale /flash/system/userTable11 before 8.11 upgrade
+      ale.aos8.aos8_command:
+        commands:
+          - "rm /flash/system/userTable11"
+      when:
+        - has_stale_usertable11 | bool
+        - clean_stale_usertable | bool
+
+    - name: 1n. Collect pre-upgrade MAC, UNP/NAC, interface status, and VC topology
+      ale.aos8.aos8_command:
+        commands:
+          - "show mac-learning"
+          - "show unp user"
+          - "show interfaces status"
+          - "show virtual-chassis topology"
+      register: pre_core
+      ignore_errors: yes
+      tags: [preflight]
+
+    - name: 1o. Collect pre-upgrade PoE port status per active chassis
+      ale.aos8.aos8_command:
+        commands:
+          - "show lanpower slot {{ item }}/1"
+      loop: >-
+        {{
+          pre_core.stdout[3] | default('')
+          | regex_findall('(?m)^\s*(\d+)\s+(?:Master|Slave|Idle|PassThrough)\s+Running')
+        }}
+      when: sys_audit.stdout[0] is search('OS6[0-9]{3}E?-(P|PH)')
+      register: pre_poe
+      ignore_errors: yes
+      tags: [preflight]
+
+    - name: 1p. Save pre-upgrade telemetry snapshot to local disk
+      ansible.builtin.copy:
+        dest: "{{ reports_dir }}/.pre_{{ inventory_hostname }}.json"
+        content: >-
+          {{
+            {
+              "host": inventory_hostname,
+              "pre_core": pre_core.stdout | default([]),
+              "pre_poe": (pre_poe.results | default([]) | selectattr("stdout", "defined") | map(attribute="stdout") | map("first") | list)
+            } | to_nice_json
+          }}
+        mode: "0644"
+      delegate_to: localhost
+      ignore_errors: yes
+      tags: [preflight]
+
+    # =========================================================
+    # PHASE 2: CONFIG BACKUP, CHECKSUM SKIP & FIRMWARE TRANSFER
+    # =========================================================
+    - name: 1q-progress. [Progress 10%] Pre-flight gates passed & baselines saved
+      ansible.builtin.debug:
+        msg: "[##------------------] 10% | Pre-flight PASSED on {{ inventory_hostname }} ({{ detected_key }})"
+      tags: [preflight]
+
+    - name: 1q-log. Write calibrated 2% progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 2
+        total_eta_min: "{{ 27 if detected_key == 'OS6360' else (30 if detected_key in ['OS6900_NONSB', 'OS6900_SB'] else 20) }}"
+        progress_msg: "Pre-flight passed ({{ detected_key }})"
+
+    - name: 2a-pre-certify. Save and certify running config before uploading new image (Appendix D Step 4)
+      ale.aos8.aos8_command:
+        commands:
+          - "write memory flash-synchro"
+          - "copy running certified flash-synchro"
+      when:
+        - "'Running configuration    : WORKING' in (sys_audit.stdout[5] | default(''))"
+        - "'Stale' not in (sys_audit.stdout[7] | default(''))"
+        - "('CERTIFY NEEDED' in (sys_audit.stdout[5] | default(''))) or ('NOT SYNCHRONIZED' in (sys_audit.stdout[5] | default('')))"
+      register: pre_cert_out
+      ignore_errors: yes
+
+    - name: 2a-pre-certify-check. Assert pre-upload certify commands returned no errors
+      ansible.builtin.assert:
+        that:
+          - "pre_cert_out is succeeded"
+          - "not ((pre_cert_out.stdout | default([]) | join(' ')) is search('(?i)ERROR:|Invalid'))"
+        fail_msg: "Pre-upload certify failed on {{ inventory_hostname }}: {{ pre_cert_out.stdout | default(pre_cert_out.msg | default('')) }}"
+      when: pre_cert_out is defined and (pre_cert_out is not skipped)
+
+    - name: 2a-pre-reload-cancel. Clear any pre-existing stale rollback timer before upgrade
+      ale.aos8.aos8_command:
+        commands:
+          - command: "reload cancel"
+            prompt: "Confirm cancel reload"
+            answer: "y"
+      when: "'Rollback Scheduled' in (sys_audit.stdout[6] | default(''))"
+      ignore_errors: yes
+
+    - name: 2a-pre-reload-verify. Verify stale rollback timer was cleared
+      ale.aos8.aos8_command:
+        commands:
+          - "show reload"
+      register: pre_reload_after
+      retries: 3
+      delay: 3
+      until:
+        - pre_reload_after is succeeded
+        - "'Rollback Scheduled' not in (pre_reload_after.stdout[0] | default(''))"
+      when: "'Rollback Scheduled' in (sys_audit.stdout[6] | default(''))"
+
+    - name: 2a-pre-reload-cleared. Assert and print that the stale rollback timer is clear
+      ansible.builtin.assert:
+        that:
+          - "pre_reload_after is succeeded"
+          - "'Rollback Scheduled' not in (pre_reload_after.stdout[0] | default(''))"
+        success_msg: "Stale rollback timer CLEARED on {{ inventory_hostname }}: {{ pre_reload_after.stdout[0] | default('') | trim }}"
+      when: "'Rollback Scheduled' in (sys_audit.stdout[6] | default(''))"
+
+    - name: 2a. Backup configuration to local /flash/config-recovery
+      ale.aos8.aos8_command:
+        commands:
+          - "configuration backup"
+
+    - name: 2a-local-extra. Calculate local SHA-256 for discovered U-Boot and FPGA files
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        checksum_algorithm: sha256
+      loop: "{{ extra_fw_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      delegate_to: localhost
+      register: local_extra_hashes
+
+    - name: 2a-local-aos. Calculate local SHA-256 for AOS images and imgsha256sum
+      ansible.builtin.stat:
+        path: "{{ release_dir }}/{{ item }}"
+        checksum_algorithm: sha256
+      loop: "{{ sw_profile.images + ['imgsha256sum'] }}"
+      delegate_to: localhost
+      register: local_upload_hashes
+
+    - name: 2a-sw-flash. Query existing SHA-256 keys in /flash
+      ale.aos8.aos8_command:
+        commands:
+          - "image integrity get-key /flash"
+      register: sw_flash_keys
+      ignore_errors: yes
+
+    - name: 2a-sw-working. Query existing SHA-256 keys in /flash/working
+      ale.aos8.aos8_command:
+        commands:
+          - "image integrity get-key /flash/working"
+      register: sw_working_keys
+      ignore_errors: yes
+
+    - name: 2b. Upload discovered U-Boot and FPGA kit files to /flash only if needed
+      vars:
+        fname: "{{ item.item.path | basename }}"
+        fpga_m: "{{ fname | regex_search('v([0-9]+(?:\\.[0-9]+)*)', '\\1') }}"
+        fpga_target_ver: "{{ fpga_m[0] if fpga_m else '' }}"
+        uboot_norm: "{{ fname | regex_search('u-boot\\.([0-9]+\\.[0-9]+)\\.(R[0-9]+)\\.([0-9]+)\\.tar\\.gz', '\\1', '\\2', '\\3') }}"
+        uboot_m: "{{ fname | regex_search('u-boot\\.(.+?)\\.tar\\.gz', '\\1') }}"
+        uboot_target_ver: "{{ (uboot_norm[0] ~ '.' ~ uboot_norm[2] ~ '.' ~ uboot_norm[1]) if uboot_norm else (uboot_m[0] if uboot_m else '') }}"
+        needs_fpga: "{{ (fname is match('^fpga_kit')) and ((force_stage_fw | bool) or (fpga_target_ver == '') or ((sw_fpga_vers | default([]) | length) == 0) or ((sw_fpga_vers | default([]) | reject('equalto', fpga_target_ver) | list | length) > 0)) }}"
+        needs_uboot: "{{ (fname is match('^u-boot')) and ((force_stage_fw | bool) or (uboot_target_ver == '') or ((sw_uboot_vers | default([]) | length) == 0) or ((sw_uboot_vers | default([]) | reject('equalto', uboot_target_ver) | list | length) > 0)) }}"
+      ansible.netcommon.net_put:
+        src: "{{ item.item.path }}"
+        dest: "/flash/{{ fname }}"
+      loop: "{{ local_extra_hashes.results }}"
+      loop_control:
+        label: "{{ item.item.path | basename }}"
+      when:
+        - "(needs_fpga | bool) or (needs_uboot | bool)"
+        - "item.stat.checksum not in (sw_flash_keys.stdout[0] | default(''))"
+
+    - name: 2c-pre-reset. Reset persistent SSH socket before FPGA/U-Boot staging
+      meta: reset_connection
+
+    - name: 2c-stage. Stage discovered FPGA kit with automatic one-time retry on SSH/staging error
+      block:
+        - name: 2c. Stage discovered FPGA kit on all VC members if not already at target version
+          vars:
+            fpga_m: "{{ item.path | basename | regex_search('v([0-9]+(?:\\.[0-9]+)*)', '\\1') }}"
+            fpga_target_ver: "{{ fpga_m[0] if fpga_m else '' }}"
+          ale.aos8.aos8_command:
+            commands:
+              - "update fpga-cpld cmm all file {{ item.path | basename }}"
+          loop: "{{ extra_fw_files.files }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          when:
+            - "(item.path | basename) is match('^fpga_kit')"
+            - "(force_stage_fw | bool) or (fpga_target_ver == '') or ((sw_fpga_vers | default([]) | length) == 0) or ((sw_fpga_vers | default([]) | reject('equalto', fpga_target_ver) | list | length) > 0)"
+          register: fpga_stage_out
+      rescue:
+        - name: 2c-rescue-reset. Reset SSH connection after FPGA staging failure
+          meta: reset_connection
+        - name: 2c-rescue-pause. Brief pause before FPGA staging retry
+          ansible.builtin.pause:
+            seconds: 10
+        - name: 2c-retry. Retry staging FPGA kit once after transient SSH/channel error
+          vars:
+            fpga_m: "{{ item.path | basename | regex_search('v([0-9]+(?:\\.[0-9]+)*)', '\\1') }}"
+            fpga_target_ver: "{{ fpga_m[0] if fpga_m else '' }}"
+          ale.aos8.aos8_command:
+            commands:
+              - "update fpga-cpld cmm all file {{ item.path | basename }}"
+          loop: "{{ extra_fw_files.files }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          when:
+            - "(item.path | basename) is match('^fpga_kit')"
+            - "(force_stage_fw | bool) or (fpga_target_ver == '') or ((sw_fpga_vers | default([]) | length) == 0) or ((sw_fpga_vers | default([]) | reject('equalto', fpga_target_ver) | list | length) > 0)"
+          register: fpga_stage_out
+
+    - name: 2c-out. Display FPGA staging output across stack members
+      ansible.builtin.debug:
+        msg: "{{ (item.stdout | default([]) | join('\n')).splitlines() }}"
+      loop: "{{ fpga_stage_out.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.path | basename | default('skipped') }}"
+      when: item is not skipped
+
+    - name: 2d-pre-reset. Reset persistent SSH socket before U-Boot staging
+      meta: reset_connection
+
+    - name: 2d-stage. Stage discovered U-Boot with automatic one-time retry on SSH/staging error
+      block:
+        - name: 2d. Stage discovered U-Boot on all VC members if not already at target version
+          vars:
+            uboot_norm: "{{ item.path | basename | regex_search('u-boot\\.([0-9]+\\.[0-9]+)\\.(R[0-9]+)\\.([0-9]+)\\.tar\\.gz', '\\1', '\\2', '\\3') }}"
+            uboot_m: "{{ item.path | basename | regex_search('u-boot\\.(.+?)\\.tar\\.gz', '\\1') }}"
+            uboot_target_ver: "{{ (uboot_norm[0] ~ '.' ~ uboot_norm[2] ~ '.' ~ uboot_norm[1]) if uboot_norm else (uboot_m[0] if uboot_m else '') }}"
+          ale.aos8.aos8_command:
+            commands:
+              - "update uboot cmm all file /flash/{{ item.path | basename }}"
+          loop: "{{ extra_fw_files.files }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          when:
+            - "(item.path | basename) is match('^u-boot')"
+            - "(force_stage_fw | bool) or (uboot_target_ver == '') or ((sw_uboot_vers | default([]) | length) == 0) or ((sw_uboot_vers | default([]) | reject('equalto', uboot_target_ver) | list | length) > 0)"
+          register: uboot_stage_out
+      rescue:
+        - name: 2d-rescue-reset. Reset SSH connection after U-Boot staging failure
+          meta: reset_connection
+        - name: 2d-rescue-pause. Brief pause before U-Boot staging retry
+          ansible.builtin.pause:
+            seconds: 10
+        - name: 2d-retry. Retry staging U-Boot once after transient SSH/channel error
+          vars:
+            uboot_norm: "{{ item.path | basename | regex_search('u-boot\\.([0-9]+\\.[0-9]+)\\.(R[0-9]+)\\.([0-9]+)\\.tar\\.gz', '\\1', '\\2', '\\3') }}"
+            uboot_m: "{{ item.path | basename | regex_search('u-boot\\.(.+?)\\.tar\\.gz', '\\1') }}"
+            uboot_target_ver: "{{ (uboot_norm[0] ~ '.' ~ uboot_norm[2] ~ '.' ~ uboot_norm[1]) if uboot_norm else (uboot_m[0] if uboot_m else '') }}"
+          ale.aos8.aos8_command:
+            commands:
+              - "update uboot cmm all file /flash/{{ item.path | basename }}"
+          loop: "{{ extra_fw_files.files }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          when:
+            - "(item.path | basename) is match('^u-boot')"
+            - "(force_stage_fw | bool) or (uboot_target_ver == '') or ((sw_uboot_vers | default([]) | length) == 0) or ((sw_uboot_vers | default([]) | reject('equalto', uboot_target_ver) | list | length) > 0)"
+          register: uboot_stage_out
+
+    - name: 2d-out. Display U-Boot staging output across stack members
+      ansible.builtin.debug:
+        msg: "{{ (item.stdout | default([]) | join('\n')).splitlines() }}"
+      loop: "{{ uboot_stage_out.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.path | basename | default('skipped') }}"
+      when: item is not skipped
+
+    - name: 2d-progress. [Progress 25%] U-Boot / FPGA staging complete — uploading AOS image
+      ansible.builtin.debug:
+        msg: "[#####---------------] 25% | U-Boot/FPGA ready on {{ inventory_hostname }}; uploading {{ sw_profile.images | join(', ') }}"
+
+    - name: 2d-log. Write 25% progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 25
+        progress_msg: "FPGA/U-Boot staged; uploading {{ sw_profile.images | join(', ') }}"
+
+    - name: 2e-pre-reset. Reset SSH connection before AOS image upload
+      meta: reset_connection
+
+    - name: 2e. Upload AOS image file(s) to /flash/working (if checksum differs)
+      ansible.netcommon.net_put:
+        src: "{{ release_dir }}/{{ item.item }}"
+        dest: "/flash/working/{{ item.item }}"
+      loop: "{{ local_upload_hashes.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - "item.item in sw_profile.images"
+        - "item.stat.checksum not in (sw_working_keys.stdout[0] | default(''))"
+
+    - name: 2f-pre-reset. Reset SSH connection before imgsha256sum upload
+      meta: reset_connection
+
+    - name: 2f. Upload platform SHA-256 checksum file (if checksum differs)
+      block:
+        - name: 2f-put. Transfer imgsha256sum to /flash/working/imgsha256sum
+          ansible.netcommon.net_put:
+            src: "{{ release_dir }}/imgsha256sum"
+            dest: "/flash/working/imgsha256sum"
+          when: >
+            (
+              local_upload_hashes.results
+              | selectattr('item', 'equalto', 'imgsha256sum')
+              | map(attribute='stat.checksum')
+              | first
+            ) not in (sw_working_keys.stdout[0] | default(''))
+      rescue:
+        - name: 2f-reset. Reset SSH connection after banner reset and retry imgsha256sum
+          meta: reset_connection
+        - name: 2f-retry. Retry imgsha256sum upload once
+          ansible.netcommon.net_put:
+            src: "{{ release_dir }}/imgsha256sum"
+            dest: "/flash/working/imgsha256sum"
+
+    # =========================================================
+    # PHASE 3: VERIFY HASH & RELOAD WITH ROLLBACK TIMER
+    # =========================================================
+    - name: 3a. Calculate local SHA-256 checksum of AOS image(s)
+      ansible.builtin.stat:
+        path: "{{ release_dir }}/{{ item }}"
+        checksum_algorithm: sha256
+      loop: "{{ sw_profile.images }}"
+      delegate_to: localhost
+      register: local_img_hashes
+
+    - name: 3b. Calculate SHA-256 checksum on switch (/flash/working)
+      ale.aos8.aos8_command:
+        commands:
+          - "image integrity get-key /flash/working"
+      register: switch_img_hashes
+
+    - name: 3c. Verify switch SHA-256 matches local image file(s)
+      assert:
+        quiet: true
+        that:
+          - "item.stat.checksum in switch_img_hashes.stdout[0]"
+        fail_msg: >-
+          Checksum mismatch for {{ item.item }} on {{ inventory_hostname }}!
+          Expected: {{ item.stat.checksum }}
+          Switch output: {{ switch_img_hashes.stdout[0] }}
+      loop: "{{ local_img_hashes.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: 3c-progress. [Progress 45%] AOS image SHA-256 verified — initiating reload
+      ansible.builtin.debug:
+        msg: "[#########-----------] 45% | SHA-256 verified on {{ inventory_hostname }}; triggering reload"
+
+    - name: 3c-log. Write calibrated 38% progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 38
+        total_eta_min: "{{ 27 if detected_key == 'OS6360' else (30 if detected_key in ['OS6900_NONSB', 'OS6900_SB'] else 20) }}"
+        progress_msg: "AOS image SHA-256 verified; initiating reload"
+
+    - name: 3d. Reload from working with configurable safety rollback
+      ansible.builtin.command:
+        cmd: >-
+          {{ ansible_playbook_python | default('python3') }}
+          {{ playbook_dir }}/scripts/reload_switch.py
+          --host {{ ansible_host }}
+          --user {{ ansible_user }}
+          --rollback-timeout {{ rollback_timeout }}
+      environment:
+        AOS_PASSWORD: "{{ ansible_password }}"
+      delegate_to: localhost
+      register: reload_out
+
+    - name: 3d-status. [Progress 60%] Reload initiated — waiting for switch to boot
+      ansible.builtin.debug:
+        msg: >-
+          [############--------] 60% | {{ reload_out.stdout | default('Reload initiated on ' ~ inventory_hostname) }}
+          | Expected boot: {{ sw_profile.reload_estimate | default('4-6 min') }}
+
+    - name: 3d-log. Write calibrated 40% progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 40
+        total_eta_min: "{{ 27 if detected_key == 'OS6360' else (30 if detected_key in ['OS6900_NONSB', 'OS6900_SB'] else 20) }}"
+        progress_msg: "Reload initiated; expected boot {{ sw_profile.reload_estimate | default('4-6 min') }}"
+
+    - name: 3e. Reset dead persistent SSH socket
+      meta: reset_connection
+
+    - name: 3e-wait-down. Wait for switch SSH (port 22) to actually drop (multi-chassis pre-reboot flash sync)
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 22
+        timeout: 360
+        state: stopped
+      delegate_to: localhost
+      ignore_errors: true
+
+    - name: 3e-log-down. Log switch went offline for reboot
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 52
+        total_eta_min: "{{ 27 if detected_key == 'OS6360' else (30 if detected_key in ['OS6900_NONSB', 'OS6900_SB'] else 20) }}"
+        progress_msg: "Switch went offline (port 22 down); waiting for reboot to complete"
+
+    - name: 3f. Wait for switch SSH (port 22) to come back online
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 22
+        delay: 30
+        timeout: "{{ ((rollback_timeout | int) * 60) + (sw_profile.reload_wait_adjust | default(-180) | int) }}"
+        state: started
+      delegate_to: localhost
+
+    - name: 3f-log-up. Log SSH port 22 back online
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 65
+        progress_msg: "SSH port 22 back online; settling {{ post_boot_delay }}s before VC & rollback checks"
+
+    - name: 3g. Settle pause for VC/daemons to finish coming up before Phase 4
+      ansible.builtin.pause:
+        seconds: "{{ post_boot_delay | int }}"
+      when: (post_boot_delay | int) > 0
+
+    # =========================================================
+    # PHASE 4: ROLLBACK CANCEL, CERTIFY, CLEANUP & REPORT
+    # =========================================================
+    - name: 4a. Check if rollback timer is active
+      ale.aos8.aos8_command:
+        commands:
+          - "show reload"
+      vars:
+        ansible_command_timeout: 60
+      register: reload_before
+      retries: 4
+      delay: 15
+      until: reload_before is succeeded
+
+    - name: 4a-vc-check. Wait for all pre-upgrade VC members to rejoin BEFORE canceling rollback or certifying
+      vars:
+        expected_vc_cnt: "{{ (pre_core.stdout[3] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running')) | length }}"
+      ale.aos8.aos8_command:
+        commands:
+          - "show virtual-chassis topology"
+      register: post_boot_vc_out
+      retries: 18
+      delay: 10
+      until:
+        - post_boot_vc_out is succeeded
+        - "(expected_vc_cnt | int) == 0 or ((post_boot_vc_out.stdout[0] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running')) | length) == (expected_vc_cnt | int)"
+      when: "(expected_vc_cnt | int) >= 2"
+
+    - name: 4a-vc-gate. [SAFETY GATE] Keep rollback timer active if any VC member is missing
+      vars:
+        expected_vc_list: "{{ pre_core.stdout[3] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running') }}"
+        actual_vc_list: "{{ post_boot_vc_out.stdout[0] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running') }}"
+      ansible.builtin.assert:
+        that:
+          - "(actual_vc_list | length) == (expected_vc_list | length)"
+        fail_msg: >-
+          CRITICAL VC SAFETY STOP on {{ inventory_hostname }}!
+          Only {{ actual_vc_list | length }}/{{ expected_vc_list | length }} VC members are Running
+          (expected: {{ expected_vc_list | join(',') }}, actual: {{ actual_vc_list | join(',') }}).
+          Leaving rollback timer ACTIVE (NOT canceling reload, NOT certifying) so the stack rolls back automatically.
+          Topology: {{ post_boot_vc_out.stdout[0] | default('unknown') }}
+      when: "(expected_vc_list | length) >= 2"
+
+    - name: 4a-vc-log. Log VC rejoin check result
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 68
+        progress_msg: "VC check PASSED: all {{ (pre_core.stdout[3] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running')) | length }} members Running"
+
+    - name: 4b. Cancel rollback timer and confirm (Y)
+      ale.aos8.aos8_command:
+        commands:
+          - command: "reload cancel"
+            prompt: "Confirm cancel reload"
+            answer: "y"
+      when: "'Rollback Scheduled' in reload_before.stdout[0]"
+
+    - name: 4c. Verify rollback timer is cleared
+      ale.aos8.aos8_command:
+        commands:
+          - "show reload"
+      register: reload_after
+      retries: 6
+      delay: 5
+      until:
+        - reload_after is succeeded
+        - "'Rollback Scheduled' not in reload_after.stdout[0]"
+
+    - name: 4d. Halt if rollback timer is still scheduled
+      assert:
+        that:
+          - "'Rollback Scheduled' not in reload_after.stdout[0]"
+        fail_msg: "CRITICAL on {{ inventory_hostname }}: Rollback timer is still active! Output: {{ reload_after.stdout[0] }}"
+
+    - name: 4d-log. Log rollback timer cleared
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 70
+        progress_msg: "Rollback timer canceled and verified cleared"
+
+    - name: 4e. Verify target AOS version is running
+      ale.aos8.aos8_command:
+        commands:
+          - "show microcode"
+      register: microcode_out
+
+    - name: 4f. Abort certification if switch rolled back
+      assert:
+        that:
+          - "expected_aos_version in microcode_out.stdout[0]"
+        fail_msg: >-
+          Switch did not boot into {{ expected_aos_version }}!
+          Current microcode: {{ microcode_out.stdout[0] }}.
+          If U-Boot was updated during this run, the first reload may have rolled back to the
+          old certified image; re-run the same playbook command to complete the upgrade.
+
+    - name: 4f-progress. [Progress 75%] Switch online on {{ expected_aos_version }} & rollback cleared — certifying
+      ansible.builtin.debug:
+        msg: "[###############-----] 75% | {{ inventory_hostname }} booted into {{ expected_aos_version }}; certifying & syncing flash"
+
+    - name: 4f-log. Write 75% progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 75
+        progress_msg: "Booted {{ expected_aos_version }}; rollback cleared; certifying and syncing flash"
+
+    - name: 4g. Certify running directory and sync flash across VC/CMMs
+      ale.aos8.aos8_command:
+        commands:
+          - "copy running certified flash-synchro"
+      register: cert_cmd_out
+      retries: 3
+      delay: 15
+      until: cert_cmd_out is succeeded
+
+    - name: 4g-cmd-check. Assert certify command returned no errors
+      ansible.builtin.assert:
+        that:
+          - "cert_cmd_out is succeeded"
+          - "not ((cert_cmd_out.stdout | default([]) | join(' ')) is search('(?i)ERROR:|Invalid'))"
+        fail_msg: "Certify command failed on {{ inventory_hostname }}: {{ cert_cmd_out.stdout | default(cert_cmd_out.msg | default('')) }}"
+
+    - name: 4g-wait. Brief pause for certification and flash sync to settle
+      ansible.builtin.pause:
+        seconds: 15
+
+    - name: 4g-show. Check running-directory status after certification
+      ale.aos8.aos8_command:
+        commands:
+          - "show running-directory"
+      register: cert_out
+      retries: 8
+      delay: 15
+      until:
+        - cert_out is succeeded
+        - "'CERTIFIED' in cert_out.stdout[0]"
+        - "'SYNCHRONIZED' in cert_out.stdout[0]"
+
+    - name: 4g-check. Assert running directory is certified and synchronized
+      assert:
+        that:
+          - "'CERTIFIED' in cert_out.stdout[0]"
+          - "'SYNCHRONIZED' in cert_out.stdout[0]"
+        fail_msg: "Certification or flash synchronization check failed on {{ inventory_hostname }}: {{ cert_out.stdout[0] }}"
+
+    - name: 4h. Remove staged U-Boot and FPGA kit files from /flash
+      ale.aos8.aos8_command:
+        commands:
+          - "rm /flash/{{ item.path | basename }}"
+      loop: "{{ extra_fw_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      when: extra_fw_files.files | length > 0
+      ignore_errors: yes
+
+    - name: 4h-progress. [Progress 85%] Certified & synced — settling {{ post_telemetry_delay }}s before final report
+      ansible.builtin.debug:
+        msg: "[#################---] 85% | {{ inventory_hostname }} CERTIFIED & SYNCHRONIZED; waiting {{ post_telemetry_delay }}s for telemetry"
+
+    - name: 4h-log. Write calibrated 89% progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 89
+        total_eta_min: "{{ 27 if detected_key == 'OS6360' else (30 if detected_key in ['OS6900_NONSB', 'OS6900_SB'] else 20) }}"
+        progress_msg: "CERTIFIED & SYNCHRONIZED; settling telemetry for {{ post_telemetry_delay }}s"
+
+    - name: 4h-wait. Wait for PoE devices, NAC/UNP sessions, and MAC table to settle
+      ansible.builtin.pause:
+        seconds: "{{ post_telemetry_delay | int }}"
+      when: (post_telemetry_delay | int) > 0
+
+    - name: 4h-post-reset. Reset persistent SSH socket after settle pause
+      meta: reset_connection
+
+    - name: 4h-snmp-pre. Check SNMPv3 reachability with snmpwalk before applying fix
+      ansible.builtin.command:
+        cmd: >
+          snmpwalk -v3 -l authPriv -u {{ snmpv3_ro_user }} -a MD5 -A "{{ snmpv3_ro_password }}" -x DES -X "{{ snmpv3_ro_password }}"
+          -t 3 -r 1 {{ ansible_host }} 1.3.6.1.2.1.1.1.0
+      delegate_to: localhost
+      register: snmp_pre_walk
+      failed_when: false
+      changed_when: false
+      ignore_errors: yes
+      no_log: true
+      when: (snmpv3_ro_password | length) > 0
+
+    - name: 4h-snmp-apply. Apply SNMPv3 and LLDP commands if initial snmpwalk failed
+      ale.aos8.aos8_command:
+        commands:
+          - "system security crypto-strong-security disable"
+          - "user password-policy min-nonalpha 0"
+          - "user password-policy min-digit 0"
+          - 'user {{ snmpv3_rw_user }} password "{{ snmpv3_rw_password }}" md5+des read-write all'
+          - 'user {{ snmpv3_ro_user }} password "{{ snmpv3_ro_password }}" md5+des read-only all'
+          - "lldp chassis notification enable"
+          - "lldp chassis tlv management port-description enable system-name enable"
+      when:
+        - (snmpv3_ro_password | length) > 0
+        - (snmpv3_rw_password | length) > 0
+        - snmp_pre_walk.rc | default(0) != 0
+      ignore_errors: yes
+      no_log: true
+
+    - name: 4h-snmp-post. Verify SNMPv3 reachability with snmpwalk after applying fix
+      ansible.builtin.command:
+        cmd: >
+          snmpwalk -v3 -l authPriv -u {{ snmpv3_ro_user }} -a MD5 -A "{{ snmpv3_ro_password }}" -x DES -X "{{ snmpv3_ro_password }}"
+          -t 3 -r 1 {{ ansible_host }} 1.3.6.1.2.1.1.1.0
+      delegate_to: localhost
+      register: snmp_post_walk
+      failed_when: false
+      changed_when: false
+      when:
+        - (snmpv3_ro_password | length) > 0
+        - snmp_pre_walk.rc | default(0) != 0
+      ignore_errors: yes
+      no_log: true
+
+    - name: 4h-snmp-save. Save and synchronize configuration if post-fix snmpwalk succeeded
+      ale.aos8.aos8_command:
+        commands:
+          - "write memory flash-synchro"
+      register: snmp_save_out
+      when:
+        - (snmpv3_ro_password | length) > 0
+        - snmp_pre_walk.rc | default(0) != 0
+        - snmp_post_walk.rc | default(1) == 0
+      ignore_errors: yes
+
+    - name: 4h-snmp-save-check. Assert SNMP fix save returned no errors
+      ansible.builtin.assert:
+        that:
+          - "snmp_save_out is succeeded"
+          - "not ((snmp_save_out.stdout | default([]) | join(' ')) is search('(?i)ERROR:|Invalid'))"
+        fail_msg: "SNMP-fix save failed on {{ inventory_hostname }}: {{ snmp_save_out.stdout | default(snmp_save_out.msg | default('')) }}"
+      when: snmp_save_out is defined and (snmp_save_out is not skipped)
+
+    - name: 4i. Collect post-upgrade MAC, UNP/NAC, interface status, and VC topology
+      ale.aos8.aos8_command:
+        commands:
+          - "show mac-learning"
+          - "show unp user"
+          - "show interfaces status"
+          - "show virtual-chassis topology"
+      register: post_core
+      ignore_errors: yes
+
+    - name: 4j. Collect post-upgrade PoE port status per active chassis
+      ale.aos8.aos8_command:
+        commands:
+          - "show lanpower slot {{ item }}/1"
+      loop: >-
+        {{
+          post_core.stdout[3] | default('')
+          | regex_findall('(?m)^\s*(\d+)\s+(?:Master|Slave|Idle|PassThrough)\s+Running')
+        }}
+      when: sys_audit.stdout[0] is search('OS6[0-9]{3}E?-(P|PH)')
+      register: post_poe
+      ignore_errors: yes
+
+    - name: 4k-build. Build Before vs. After upgrade telemetry report
+      vars:
+        show_full_tables: "{{ include_full_tables | default(false) | bool }}"
+        pre_mac_txt: "{{ pre_core.stdout[0] | default('') }}"
+        post_mac_txt: "{{ post_core.stdout[0] | default('') }}"
+        pre_mac_m: "{{ pre_mac_txt | regex_search('Total number of Valid MAC addresses above\\s*=\\s*(\\d+)', '\\1') }}"
+        post_mac_m: "{{ post_mac_txt | regex_search('Total number of Valid MAC addresses above\\s*=\\s*(\\d+)', '\\1') }}"
+        pre_mac_cnt: "{{ pre_mac_m[0] if pre_mac_m else 'N/A' }}"
+        post_mac_cnt: "{{ post_mac_m[0] if post_mac_m else 'N/A' }}"
+
+        pre_mac_rows: "{{ pre_mac_txt | regex_findall('(?m)^\\s*(\\S+)\\s+(\\S+)\\s+([0-9a-fA-F:]{17})\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)') }}"
+        post_mac_rows: "{{ post_mac_txt | regex_findall('(?m)^\\s*(\\S+)\\s+(\\S+)\\s+([0-9a-fA-F:]{17})\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)') }}"
+        pre_mac_lines: "{{ pre_mac_rows | map('join', ' | ') | list }}"
+        post_mac_lines: "{{ post_mac_rows | map('join', ' | ') | list }}"
+        mac_missing: "{{ pre_mac_lines | difference(post_mac_lines) }}"
+        mac_added: "{{ post_mac_lines | difference(pre_mac_lines) }}"
+
+        pre_vc_members: "{{ (pre_core.stdout[3] | default('')) | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running') }}"
+        post_vc_members: "{{ (post_core.stdout[3] | default('')) | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running') }}"
+
+        pre_if_rows: "{{ (pre_core.stdout[2] | default('')) | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+(?:en|dis)\\s+(?:en|dis)\\s+(\\S+)') }}"
+        post_if_rows: "{{ (post_core.stdout[2] | default('')) | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+(?:en|dis)\\s+(?:en|dis)\\s+(\\S+)') }}"
+        pre_if_speeds: "{{ pre_if_rows | map(attribute=1) | list }}"
+        post_if_speeds: "{{ post_if_rows | map(attribute=1) | list }}"
+        pre_ports_up: "{{ pre_if_rows | rejectattr(1, 'equalto', '-') | map(attribute=0) | list }}"
+        post_ports_up: "{{ post_if_rows | rejectattr(1, 'equalto', '-') | map(attribute=0) | list }}"
+        ports_went_down: "{{ pre_ports_up | difference(post_ports_up) }}"
+        ports_came_up: "{{ post_ports_up | difference(pre_ports_up) }}"
+
+        pre_poe_txt: "{{ (pre_poe.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | map('first') | join('\n')) }}"
+        post_poe_txt: "{{ (post_poe.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | map('first') | join('\n')) }}"
+        pre_poe_active: "{{ pre_poe_txt | regex_findall('(?m)^\\s*\\d+/\\d+/\\d+\\s+\\d+\\s+([1-9]\\d*)\\s+') | length }}"
+        post_poe_active: "{{ post_poe_txt | regex_findall('(?m)^\\s*\\d+/\\d+/\\d+\\s+\\d+\\s+([1-9]\\d*)\\s+') | length }}"
+        pre_poe_ports: "{{ pre_poe_txt | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+\\d+\\s+[1-9]\\d*\\s+') | unique | list }}"
+        post_poe_ports: "{{ post_poe_txt | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+\\d+\\s+[1-9]\\d*\\s+') | unique | list }}"
+        poe_lost: "{{ pre_poe_ports | difference(post_poe_ports) }}"
+        poe_new: "{{ post_poe_ports | difference(pre_poe_ports) }}"
+        mac_missing_access: "{{ mac_missing | reject('search', '[|] 0/') | list }}"
+        mac_missing_uplink: "{{ mac_missing | select('search', '[|] 0/') | list }}"
+        mac_added_access: "{{ mac_added | reject('search', '[|] 0/') | list }}"
+        mac_added_uplink: "{{ mac_added | select('search', '[|] 0/') | list }}"
+
+        pre_unp_txt: "{{ pre_core.stdout[1] | default('') }}"
+        post_unp_txt: "{{ post_core.stdout[1] | default('') }}"
+        pre_unp_m: "{{ pre_unp_txt | regex_search('Total users\\s*:\\s*(\\d+)', '\\1') }}"
+        post_unp_m: "{{ post_unp_txt | regex_search('Total users\\s*:\\s*(\\d+)', '\\1') }}"
+        pre_unp_cnt: "{{ pre_unp_m[0] if pre_unp_m else '0' }}"
+        post_unp_cnt: "{{ post_unp_m[0] if post_unp_m else '0' }}"
+        pre_unp_rows: "{{ pre_unp_txt | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+(\\S+)\\s+([0-9a-fA-F:]{17})\\s+(\\S+)\\s+(\\d+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)') }}"
+        post_unp_rows: "{{ post_unp_txt | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+(\\S+)\\s+([0-9a-fA-F:]{17})\\s+(\\S+)\\s+(\\d+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)') }}"
+        pre_unp_lines: "{{ pre_unp_rows | map('join', ' | ') | list }}"
+        post_unp_lines: "{{ post_unp_rows | map('join', ' | ') | list }}"
+        unp_missing: "{{ pre_unp_lines | difference(post_unp_lines) }}"
+        unp_added: "{{ post_unp_lines | difference(pre_unp_lines) }}"
+      ansible.builtin.set_fact:
+        silent_unp_candidate_ports: >-
+          {{
+            pre_unp_rows
+            | selectattr(1, 'match', '^[0-9a-fA-F:]{17}$')
+            | map(attribute=0)
+            | unique
+            | difference(post_unp_rows | map(attribute=0) | unique | list)
+            | intersect(post_ports_up)
+            | list
+          }}
+        silent_unp_candidate_ips: >-
+          {{
+            pre_unp_rows
+            | selectattr(1, 'match', '^[0-9a-fA-F:]{17}$')
+            | selectattr(0, 'in', post_ports_up)
+            | rejectattr(0, 'in', (post_unp_rows | map(attribute=0) | unique | list))
+            | map(attribute=3)
+            | select('match', '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+            | unique
+            | list
+          }}
+        upgrade_report_lines: >-
+          {{
+            [
+              '========================================================================',
+              'BEFORE VS. AFTER REPORT: ' ~ inventory_hostname,
+              '========================================================================',
+              'VC Members    : Before = ' ~ (pre_vc_members | length) ~ ' (' ~ (pre_vc_members | join(',')) ~ ') | After = ' ~ (post_vc_members | length) ~ ' (' ~ (post_vc_members | join(',')) ~ ')',
+              'MAC Addresses : Before = ' ~ pre_mac_cnt ~ ' | After = ' ~ post_mac_cnt ~ ' (Missing: ' ~ (mac_missing | length) ~ ', New/Changed: ' ~ (mac_added | length) ~ ')',
+              'Interfaces    : Before UP = ' ~ (pre_ports_up | length) ~ ', DOWN = ' ~ (pre_if_speeds | select('equalto', '-') | list | length) ~ ' | After UP = ' ~ (post_ports_up | length) ~ ', DOWN = ' ~ (post_if_speeds | select('equalto', '-') | list | length) ~ '',
+              'Before Speeds : 10M=' ~ (pre_if_speeds | select('equalto', '10') | list | length) ~ ', 100M=' ~ (pre_if_speeds | select('equalto', '100') | list | length) ~ ', 1G=' ~ (pre_if_speeds | select('equalto', '1000') | list | length) ~ ', 2.5G=' ~ (pre_if_speeds | select('equalto', '2500') | list | length) ~ ', 10G=' ~ (pre_if_speeds | select('equalto', '10000') | list | length) ~ ', 20G=' ~ (pre_if_speeds | select('equalto', '20000') | list | length),
+              'After Speeds  : 10M=' ~ (post_if_speeds | select('equalto', '10') | list | length) ~ ', 100M=' ~ (post_if_speeds | select('equalto', '100') | list | length) ~ ', 1G=' ~ (post_if_speeds | select('equalto', '1000') | list | length) ~ ', 2.5G=' ~ (post_if_speeds | select('equalto', '2500') | list | length) ~ ', 10G=' ~ (post_if_speeds | select('equalto', '10000') | list | length) ~ ', 20G=' ~ (post_if_speeds | select('equalto', '20000') | list | length),
+              'PoE Powered   : Before = ' ~ pre_poe_active ~ ' | After = ' ~ post_poe_active,
+              'PoE Lost      : ' ~ (poe_lost | length) ~ ' (' ~ ((poe_lost | join(', ')) if (poe_lost | length > 0) else 'none') ~ ')',
+              'PoE New       : ' ~ (poe_new | length) ~ ' (' ~ ((poe_new | join(', ')) if (poe_new | length > 0) else 'none') ~ ')',
+              'Silent-Ports  : ' ~ ('SKIPPED (OS6900 — not applicable)' if not (sw_profile.silent_ports | default(true) | bool) else ('auto-fix enabled' if (auto_fix_silent_unp | default(true) | bool) else 'disabled')),
+              'UNP/NAC Users : Before = ' ~ pre_unp_cnt ~ ' | After = ' ~ post_unp_cnt ~ ' (Missing: ' ~ (unp_missing | length) ~ ', New/Changed: ' ~ (unp_added | length) ~ ')',
+              '------------------------------------------------------------------------',
+              'DIFF - PORTS DOWN AFTER UPGRADE (' ~ (ports_went_down | length) ~ '):'
+            ]
+            + (([ '  (none)' ] if (ports_went_down | length == 0) else (ports_went_down | map('regex_replace', '^', '  - ') | list)))
+            + [
+              'DIFF - PORTS UP AFTER UPGRADE (' ~ (ports_came_up | length) ~ '):'
+            ]
+            + (([ '  (none)' ] if (ports_came_up | length == 0) else (ports_came_up | map('regex_replace', '^', '  + ') | list)))
+            + [
+              '------------------------------------------------------------------------',
+              'DIFF - ACCESS-PORT MAC MISSING AFTER UPGRADE (' ~ (mac_missing_access | length) ~ '):'
+            ]
+            + (([ '  (none)' ] if (mac_missing_access | length == 0) else (mac_missing_access | map('regex_replace', '^', '  - ') | list)))
+            + [
+              'DIFF - ACCESS-PORT MAC NEW OR CHANGED AFTER UPGRADE (' ~ (mac_added_access | length) ~ '):'
+            ]
+            + (([ '  (none)' ] if (mac_added_access | length == 0) else (mac_added_access | map('regex_replace', '^', '  + ') | list)))
+            + [
+              'DIFF - UPLINK/WLAN (0/x) MAC MISSING (' ~ (mac_missing_uplink | length) ~ ') | New/Changed (' ~ (mac_added_uplink | length) ~ ') — counts only (see full tables below if enabled)'
+            ]
+            + [
+              '------------------------------------------------------------------------',
+              'DIFF - UNP/NAC MISSING AFTER UPGRADE (' ~ (unp_missing | length) ~ '):'
+            ]
+            + (([ '  (none)' ] if (unp_missing | length == 0) else (unp_missing | map('regex_replace', '^', '  - ') | list)))
+            + [
+              'DIFF - UNP/NAC NEW OR CHANGED AFTER UPGRADE (' ~ (unp_added | length) ~ '):'
+            ]
+            + (([ '  (none)' ] if (unp_added | length == 0) else (unp_added | map('regex_replace', '^', '  + ') | list)))
+            + (
+              [
+                '------------------------------------------------------------------------',
+                'BEFORE MAC TABLE (' ~ pre_mac_cnt ~ '):'
+              ]
+              + pre_mac_lines
+              + [
+                '------------------------------------------------------------------------',
+                'AFTER MAC TABLE (' ~ post_mac_cnt ~ '):'
+              ]
+              + post_mac_lines
+              + [
+                '------------------------------------------------------------------------',
+                'BEFORE UNP/NAC CLIENTS (' ~ pre_unp_cnt ~ '):'
+              ]
+              + pre_unp_lines
+              + [
+                '------------------------------------------------------------------------',
+                'AFTER UNP/NAC CLIENTS (' ~ post_unp_cnt ~ '):'
+              ]
+              + post_unp_lines
+              if show_full_tables else []
+            )
+            + [
+              '========================================================================'
+            ]
+          }}
+      ignore_errors: yes
+
+    - name: 4k. Print Before vs. After upgrade telemetry report with diff (non-blocking)
+      ansible.builtin.debug:
+        msg: "{{ upgrade_report_lines | default(['Report generation failed']) }}"
+      ignore_errors: yes
+
+    - name: 4l. Save Before vs. After upgrade telemetry report to local disk on control node
+      ansible.builtin.copy:
+        dest: "{{ reports_dir }}/{{ inventory_hostname }}.txt"
+        content: "{{ ((upgrade_report_lines | default([])) | join('\n')) ~ '\n' }}"
+        mode: "0644"
+      delegate_to: localhost
+      ignore_errors: yes
+
+    - name: 4l-silent-check-cfg. Identify which silent candidate ports do not already have direction in
+      vars:
+        cfg_snap: "{{ sys_audit.stdout[4] | default('') }}"
+        already_in_ports: "{{ cfg_snap | regex_findall('(?m)^\\s*unp port (\\d+/\\d+/\\d+) direction in\\b') | unique | list }}"
+      ansible.builtin.set_fact:
+        silent_ports_needing_cfg: "{{ silent_unp_candidate_ports | difference(already_in_ports) | list }}"
+      when:
+        - auto_fix_silent_unp | default(true) | bool
+        - "sw_profile.silent_ports | default(true) | bool"
+        - (silent_unp_candidate_ports | default([]) | length) > 0
+
+    - name: 4l-silent-apply. Auto-configure UNP silent-device mode (direction in) only on ports not already configured
+      ale.aos8.aos8_command:
+        commands: >-
+          {{
+            (
+              silent_ports_needing_cfg
+              | map('regex_replace', '^', 'unp port ') | map('regex_replace', '$', ' direction in classification ap-mode dynamic-service none')
+              | list
+            )
+            + [
+              'write memory flash-synchro',
+              'copy running certified flash-synchro'
+            ]
+          }}
+      when:
+        - auto_fix_silent_unp | default(true) | bool
+        - "sw_profile.silent_ports | default(true) | bool"
+        - (silent_ports_needing_cfg | default([]) | length) > 0
+      register: silent_unp_fix_out
+      retries: 3
+      delay: 20
+      until:
+        - silent_unp_fix_out is succeeded
+        - "not ((silent_unp_fix_out.stdout | default([]) | join(' ')) is search('(?i)command blocked for system maintenance'))"
+      ignore_errors: yes
+
+    - name: 4l-silent-apply-check. Assert silent-port config/save commands returned no errors
+      ansible.builtin.assert:
+        that:
+          - "silent_unp_fix_out is succeeded"
+          - "not ((silent_unp_fix_out.stdout | default([]) | join(' ')) is search('(?i)ERROR:|Invalid'))"
+        fail_msg: "Silent-port apply/certify failed on {{ inventory_hostname }}: {{ silent_unp_fix_out.stdout | default(silent_unp_fix_out.msg | default('')) }}"
+      when:
+        - auto_fix_silent_unp | default(true) | bool
+        - "sw_profile.silent_ports | default(true) | bool"
+        - (silent_ports_needing_cfg | default([]) | length) > 0
+
+    - name: 4l-silent-ping. Ping pre-upgrade IPs of silent ports to trigger egress ARP & MAC auth
+      ansible.builtin.shell: >-
+        for ip in {{ silent_unp_candidate_ips | join(' ') }}; do
+          ping -c 2 -W 1 "$ip" >/dev/null 2>&1 &
+        done; wait
+      delegate_to: localhost
+      changed_when: false
+      when:
+        - auto_fix_silent_unp | default(true) | bool
+        - "sw_profile.silent_ports | default(true) | bool"
+        - ping_silent_devices | default(true) | bool
+        - (silent_unp_candidate_ips | default([]) | length) > 0
+      ignore_errors: yes
+
+    - name: 4l-silent-settle. Wait 15s for pinged silent devices to authenticate
+      ansible.builtin.pause:
+        seconds: 15
+      when:
+        - auto_fix_silent_unp | default(true) | bool
+        - "sw_profile.silent_ports | default(true) | bool"
+        - (silent_unp_candidate_ports | default([]) | length) > 0
+
+    - name: 4l-silent-recheck. Collect post-remediation UNP user table
+      ale.aos8.aos8_command:
+        commands:
+          - "show unp user"
+      register: post_silent_unp
+      when:
+        - auto_fix_silent_unp | default(true) | bool
+        - "sw_profile.silent_ports | default(true) | bool"
+        - (silent_unp_candidate_ports | default([]) | length) > 0
+      ignore_errors: yes
+
+    - name: 4l-silent-report. Print and append post-remediation silent-device recovery report
+      vars:
+        recheck_txt: "{{ (post_silent_unp.stdout[0] | default('')) if (post_silent_unp is defined and post_silent_unp.stdout is defined) else '' }}"
+        recheck_m: "{{ recheck_txt | regex_search('Total users\\s*:\\s*(\\d+)') | default('', true) | regex_replace('[^0-9]', '') }}"
+        recheck_cnt: "{{ recheck_m if (recheck_m | length > 0) else '0' }}"
+        recheck_ports: "{{ recheck_txt | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+\\S+\\s+[0-9a-fA-F:]{17}') | unique | list }}"
+        recovered_ports: "{{ silent_unp_candidate_ports | intersect(recheck_ports) | list }}"
+        still_missing_ports: "{{ silent_unp_candidate_ports | difference(recheck_ports) | list }}"
+        silent_summary_lines:
+          - "------------------------------------------------------------------------"
+          - "SILENT-DEVICE REMEDIATION REPORT (direction in + IP ping wake-up)"
+          - "Ports Configured  ({{ silent_unp_candidate_ports | length }}) : {{ silent_unp_candidate_ports | join(', ') }}"
+          - "UNP Users After   : {{ recheck_cnt }}"
+          - "Recovered / Awake ({{ recovered_ports | length }}) : {{ (recovered_ports | join(', ')) if (recovered_ports | length > 0) else '(none)' }}"
+          - "Still Missing     ({{ still_missing_ports | length }}) : {{ (still_missing_ports | join(', ')) if (still_missing_ports | length > 0) else '(none)' }}"
+          - "========================================================================"
+      ansible.builtin.debug:
+        msg: "{{ silent_summary_lines }}"
+      when:
+        - auto_fix_silent_unp | default(true) | bool
+        - "sw_profile.silent_ports | default(true) | bool"
+        - (silent_unp_candidate_ports | default([]) | length) > 0
+
+    - name: 4l-silent-save. Append silent-device recovery report to local report file
+      vars:
+        recheck_txt: "{{ (post_silent_unp.stdout[0] | default('')) if (post_silent_unp is defined and post_silent_unp.stdout is defined) else '' }}"
+        recheck_m: "{{ recheck_txt | regex_search('Total users\\s*:\\s*(\\d+)') | default('', true) | regex_replace('[^0-9]', '') }}"
+        recheck_cnt: "{{ recheck_m if (recheck_m | length > 0) else '0' }}"
+        recheck_ports: "{{ recheck_txt | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+\\S+\\s+[0-9a-fA-F:]{17}') | unique | list }}"
+        recovered_ports: "{{ silent_unp_candidate_ports | intersect(recheck_ports) | list }}"
+        still_missing_ports: "{{ silent_unp_candidate_ports | difference(recheck_ports) | list }}"
+      ansible.builtin.blockinfile:
+        path: "{{ reports_dir }}/{{ inventory_hostname }}.txt"
+        marker: "# {mark} SILENT-DEVICE REMEDIATION"
+        block: |
+          SILENT-DEVICE REMEDIATION REPORT (direction in + IP ping wake-up)
+          Ports Configured  ({{ silent_unp_candidate_ports | length }}) : {{ silent_unp_candidate_ports | join(', ') }}
+          UNP Users After   : {{ recheck_cnt }}
+          Recovered / Awake ({{ recovered_ports | length }}) : {{ (recovered_ports | join(', ')) if (recovered_ports | length > 0) else '(none)' }}
+          Still Missing     ({{ still_missing_ports | length }}) : {{ (still_missing_ports | join(', ')) if (still_missing_ports | length > 0) else '(none)' }}
+      delegate_to: localhost
+      when:
+        - auto_fix_silent_unp | default(true) | bool
+        - "sw_profile.silent_ports | default(true) | bool"
+        - (silent_unp_candidate_ports | default([]) | length) > 0
+      ignore_errors: yes
+
+    - name: 4m-progress. [Progress 100%] Upgrade & post-checks complete
+      ansible.builtin.debug:
+        msg: "[####################] 100% | {{ inventory_hostname }} upgraded to {{ expected_aos_version }} and report saved."
+
+    - name: 4m-log. Write 100% progress log
+      ansible.builtin.include_tasks: tasks/log_progress.yml
+      vars:
+        progress_pct: 100
+        progress_msg: "Upgrade complete on {{ expected_aos_version }}; report saved"
+
+    - name: 4m-log-report. Append full Before/After report to per-host progress log
+      ansible.builtin.shell: >-
+        cat "{{ reports_dir }}/{{ inventory_hostname }}.txt"
+        >> "{{ reports_dir }}/{{ inventory_hostname }}_upgrade_progress.log"
+      delegate_to: localhost
+      changed_when: false
+      ignore_errors: yes
+
+    - name: 4n-batch-summary. Generate compact summary for this serial batch
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ playbook_dir }}/scripts/summarize_reports.py"
+          - --reports-dir
+          - "{{ reports_dir }}"
+          - --hosts
+          - "{{ ansible_play_batch | join(',') }}"
+          - --title
+          - "SERIAL BATCH SUMMARY ({{ ansible_play_batch | length }} hosts)"
+          - --no-details
+      delegate_to: localhost
+      register: batch_summary_out
+      changed_when: false
+      run_once: true
+      ignore_errors: yes
+
+    - name: 4n-batch-summary-out. Display batch summary
+      ansible.builtin.debug:
+        msg: "{{ batch_summary_out.stdout_lines | default(['Batch summary unavailable']) }}"
+      run_once: true
+      ignore_errors: yes

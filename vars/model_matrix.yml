@@ -1,0 +1,67 @@
+# Platform matrix for ALE OmniSwitch AOS 8 upgrades & ISSU
+model_matrix:
+  OS6360:
+    folder: "os6360"
+    images: ["Nosa.img"]
+    uboot_check: true
+    uboot_file: "u-boot.8.11.R01.114.tar.gz"
+    fpga_file: ""
+    dual_cmm: false
+    silent_ports: true
+    reload_estimate: "4-6 min"
+    reload_wait_adjust: -180
+
+  OS6560:
+    folder: "os6560"
+    images: ["Nos.img"]
+    uboot_check: true
+    uboot_file: "u-boot.8.10.R04.105.tar.gz"
+    fpga_file: "fpga_kit_9631"
+    dual_cmm: false
+    silent_ports: true
+    reload_estimate: "4-6 min"
+    reload_wait_adjust: -180
+
+  OS6860:
+    folder: "os6860"
+    images: ["Uos.img"]
+    uboot_check: true
+    uboot_file: "u-boot.8.11.R01.114.tar.gz"
+    fpga_file: "fpga_kit_8757"
+    dual_cmm: false
+    silent_ports: true
+    reload_estimate: "4-6 min"
+    reload_wait_adjust: -180
+
+  OS6860N:
+    folder: "os6860n"
+    images: ["Uosn.img"]
+    uboot_check: false
+    uboot_file: ""
+    fpga_file: ""
+    dual_cmm: false
+    silent_ports: true
+    reload_estimate: "4-6 min"
+    reload_wait_adjust: -180
+
+  OS6900_NONSB:
+    folder: "OS6900_V72_C32_V48C8_C32E"
+    images: ["Yos.img"]
+    uboot_check: false
+    uboot_file: ""
+    fpga_file: ""
+    dual_cmm: false
+    silent_ports: false
+    reload_estimate: "12-15 min (OS6900 VC)"
+    reload_wait_adjust: 300
+
+  OS6900_SB:
+    folder: "OS6900X48C6_T48C6_X48C4E_T24C2_X24C2"
+    images: ["Yos.img"]
+    uboot_check: false
+    uboot_file: ""
+    fpga_file: ""
+    dual_cmm: false
+    silent_ports: false
+    reload_estimate: "12-15 min (OS6900 VC)"
+    reload_wait_adjust: 300

@@ -1,0 +1,14 @@
+# Append a timestamped progress line (with optional ETA) for a host during upgrade.
+# Tail live: tail -f ./reports/<host>_upgrade_progress.log
+- name: "Log upgrade progress {{ progress_pct }}% for {{ inventory_hostname }}"
+  ansible.builtin.shell: >-
+    mkdir -p "{{ reports_dir | default(playbook_dir ~ '/reports') }}" &&
+    printf '%s [%3s%%]%s %s | %s\n'
+    "$(date '+%Y-%m-%d %H:%M:%S')"
+    "{{ progress_pct }}"
+    "{{ (' | ETA ~' ~ (((total_eta_min | int) * (100 - (progress_pct | int)) / 100) | round(0) | int) ~ 'm') if (total_eta_min is defined and (progress_pct | int) < 100) else (' | ETA 0m' if ((progress_pct | int) >= 100) else '') }}"
+    "{{ inventory_hostname }}"
+    "{{ progress_msg }}"
+    >> "{{ reports_dir | default(playbook_dir ~ '/reports') }}/{{ inventory_hostname }}_upgrade_progress.log"
+  delegate_to: localhost
+  changed_when: false

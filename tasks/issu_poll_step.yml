@@ -1,0 +1,115 @@
+# Single polling step for upgrade_aos8_issu.yml (prints live % progress bar + ETA + per-chassis table)
+# Uses scripts/issu_poll.py (Paramiko) so Master failover / transient SSH drops print a calm notice
+# with zero red fatal/rescue errors.
+- name: "3d-step. Poll ISSU and VC topology"
+  when: not (issu_complete | default(false) | bool)
+  block:
+    - name: 3d-query. Poll show issu status and debug show virtual-chassis topology
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python | default('python3') }}"
+          - "{{ playbook_dir }}/scripts/issu_poll.py"
+          - --host
+          - "{{ ansible_host }}"
+          - --user
+          - "{{ ansible_user }}"
+          - --timeout
+          - "15"
+      environment:
+        AOS_PASSWORD: "{{ ansible_password }}"
+      delegate_to: localhost
+      changed_when: false
+      register: issu_poll_raw
+
+    - name: 3d-eval. Evaluate per-chassis readiness, percentage, and ETA
+      vars:
+        poll_json: "{{ issu_poll_raw.stdout | from_json }}"
+        reachable: "{{ poll_json.reachable | default(false) | bool }}"
+        issu_txt: "{{ (poll_json.issu_status | default('')) | trim }}"
+        topo_txt: "{{ poll_json.vc_topo | default('') }}"
+        total_u: "{{ (pre_vc_members | length) | int }}"
+        ready_list: >-
+          {{
+            topo_txt
+            | regex_findall('(?m)^\s*(\d+)\s+(?:Master|Slave)\s+Running\+?\s+.*\s+Yes\s*$')
+          }}
+        chas_summary: >-
+          {{
+            topo_txt
+            | regex_findall('(?m)^\s*(\d+)\s+(\S+)\s+(\S+)\s+\d+\s+\d+\s+\d+\s+[0-9a-fA-F:]+\s+(\S+)\s*$')
+            | map('join', ':')
+            | join(', ')
+          }}
+        done_u: "{{ issu_txt | regex_findall('(?i)\\bComplete\\b') | length }}"
+        inprog_u: "{{ issu_txt | regex_findall('(?i)In Progress') | length }}"
+        not_active: "{{ reachable and ((issu_txt is search('(?i)not active')) | bool) }}"
+        all_ready: "{{ reachable and ((ready_list | length) == total_u) }}"
+        partial_fail: "{{ reachable and not_active and (not all_ready) }}"
+        partial_fail_streak_new: "{{ (((partial_fail_streak | default(0)) | int) + 1) if (partial_fail | bool) else 0 }}"
+        pct: >-
+          {%- if not_active and all_ready -%}
+            100
+          {%- elif not_active -%}
+            95
+          {%- else -%}
+            {{ (((done_u + (inprog_u * 0.5)) / (total_u if total_u > 0 else 1)) * 90) | round(0, 'floor') | int }}
+          {%- endif -%}
+        filled: "{{ ((pct | int) / 5) | round(0, 'floor') | int }}"
+        bar: "{{ ('#' * (filled | int)) ~ ('-' * (20 - (filled | int))) }}"
+        eta_min: >-
+          {%- if not_active and all_ready -%}
+            0
+          {%- elif not_active -%}
+            2
+          {%- else -%}
+            {{ (((total_u - done_u) - (inprog_u * 0.5)) * 5.5) | round(0, 'ceil') | int }}
+          {%- endif -%}
+      ansible.builtin.set_fact:
+        partial_fail_streak: "{{ partial_fail_streak_new | int }}"
+        issu_ready_count: "{{ ready_list | length }}"
+        issu_total_count: "{{ total_u }}"
+        issu_complete: "{{ not_active and all_ready }}"
+        issu_last_lines: >-
+          {{
+            [
+              '[' ~ bar ~ '] ' ~ pct ~ '% (Poll ' ~ poll_idx ~ '/' ~ issu_poll_retries ~ ') | Ready: ' ~ (ready_list | length) ~ '/' ~ total_u ~ ' | ETA: ~' ~ eta_min ~ 'm | ' ~ chas_summary
+            ] + (issu_txt.splitlines())
+            if reachable else
+            [
+              '[Poll ' ~ poll_idx ~ '/' ~ issu_poll_retries ~ '] ' ~ (poll_json.reason | default('Master failover / transient SSH disconnect')) ~ ' — reconnecting in ' ~ issu_poll_delay ~ 's...'
+            ]
+          }}
+
+    - name: 3d-progress. Show live ISSU chassis progress
+      ansible.builtin.debug:
+        msg: "{{ issu_last_lines }}"
+
+    - name: 3d-diag. Collect ISSU failure diagnostics when partial failure is detected
+      ale.aos8.aos8_command:
+        commands:
+          - "show issu status"
+          - "show virtual-chassis topology"
+          - "show virtual-chassis vf-link"
+          - "show log swlog | grep -i issu"
+      vars:
+        ansible_command_timeout: 45
+      register: issu_fail_diag
+      ignore_errors: yes
+      when:
+        - "(partial_fail_streak | default(0) | int) >= 12"
+
+    - name: 3d-fail. Abort if ISSU became inactive before all VC members are Ready
+      ansible.builtin.fail:
+        msg: >-
+          ISSU FAILED/INCOMPLETE on {{ inventory_hostname }}: ISSU status is 'not active'
+          but only {{ issu_ready_count | default(0) }}/{{ issu_total_count | default('?') }} chassis are Ready
+          (detected on {{ partial_fail_streak }}/12 consecutive polls).
+          Last poll output: {{ issu_last_lines | join(' || ') }}.
+          Diagnostics: {{ (issu_fail_diag.stdout | join(' || ')) if (issu_fail_diag.stdout is defined) else (issu_fail_diag.msg | default('diagnostics unavailable')) }}
+      when:
+        - "(partial_fail_streak | default(0) | int) >= 12"
+
+    - name: 3d-sleep. Wait {{ issu_poll_delay }}s before next poll
+      ansible.builtin.pause:
+        seconds: "{{ issu_poll_delay | int }}"
+      when: not (issu_complete | default(false) | bool)

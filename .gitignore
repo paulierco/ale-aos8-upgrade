@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local secrets & real inventories
+inventory.yml
+inventory_*.yml
+group_vars/
+host_vars/
+.vault_pass*
+*.vault
+
+# Firmware binaries (never commit vendor images)
+firmware/
+*.img
+*.bin
+*.tar.gz
+fpga_kit*
+imgsha256sum
+
+# Runtime outputs
+reports/
+*.log
+.DS_Store

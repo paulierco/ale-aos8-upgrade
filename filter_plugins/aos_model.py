@@ -87,10 +87,159 @@ def aos_fw_needs_update(current_vers: object, target_ver: object, force: bool = 
     return False
 
 
+def _fmt_mmss(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    m, s = divmod(sec, 60)
+    return f"{m:02d}m{s:02d}s"
+
+
+def aos_estimate_duration_sec(
+    model_key: object,
+    vc_count: int = 1,
+    strategy: str = "reload",
+    needs_uboot: bool = False,
+    needs_fpga: bool = False,
+    from_ver: object = "",
+) -> int:
+    """Estimate total upgrade duration in seconds from empirical multi-platform medians.
+
+    Calibrated across OS6360, OS6560, OS6860/OS6860N, and OS6900 upgrades (reload & ISSU).
+    """
+    mk = str(model_key or "UNKNOWN").upper()
+    vc = max(1, int(vc_count or 1))
+    strat = str(strategy or "reload").lower()
+    fver = str(from_ver or "")
+
+    if strat == "issu":
+        if mk.startswith("OS6900"):
+            per_chassis = 460 if fver.startswith("8.8.") else 300
+        elif mk in ("OS6860N", "OS6860"):
+            per_chassis = 330
+        else:
+            per_chassis = 330
+        # upload/sha (~90s) + sequential VC chassis upgrades + certify/restore/clean (~220s) + settle/report (~190s)
+        return 90 + (vc * per_chassis) + 220 + 190
+
+    # Standard reload strategy
+    if mk == "OS6360":
+        total = 1180 + max(vc - 1, 0) * 90
+        if needs_uboot:
+            total += 360
+        if needs_fpga:
+            total += 120
+        return total
+    if mk == "OS6560":
+        total = 960 + min(max(vc - 1, 0), 1) * 110 + max(vc - 2, 0) * 30
+        if needs_uboot:
+            total += 140
+        if needs_fpga:
+            total += 120
+        return total
+    if mk in ("OS6860", "OS6860N"):
+        total = 960 + max(vc - 1, 0) * 120
+        if needs_uboot:
+            total += 180
+        if needs_fpga:
+            total += 120
+        return total
+    if mk.startswith("OS6900"):
+        return 1380 + max(vc - 1, 0) * 180
+    return 1200 + max(vc - 1, 0) * 120
+
+
+def aos_issu_per_chassis_sec(model_key: object, from_ver: object = "") -> int:
+    mk = str(model_key or "").upper()
+    fver = str(from_ver or "")
+    if mk.startswith("OS6900"):
+        return 460 if fver.startswith("8.8.") else 300
+    return 330
+
+
+def aos_issu_progress(
+    elapsed_issu_sec: float,
+    total_units: int,
+    done_units: int,
+    inprog_units: int,
+    not_active: bool,
+    all_ready: bool,
+    prev_pct: int = 12,
+    per_chassis_sec: int = 330,
+    post_sec: int = 410,
+    elapsed_total_sec: float | None = None,
+) -> dict[str, object]:
+    """Compute smooth, monotonic, time-interpolated ISSU progress across 12%..72% of total play.
+
+    Prevents the progress bar from stalling at a static percentage while a chassis
+    reboots or jumping prematurely to 95% on Master failover.
+    """
+    units = max(1, int(total_units or 1))
+    el_issu = max(0.0, float(elapsed_issu_sec or 0.0))
+    el_tot = max(el_issu, float(elapsed_total_sec if elapsed_total_sec is not None else el_issu))
+    per_ch = max(60, int(per_chassis_sec or 330))
+    expected_issu_total = units * per_ch
+    issu_start_pct = 12.0
+    issu_end_pct = 72.0
+    issu_span = issu_end_pct - issu_start_pct
+
+    if not_active and all_ready:
+        pct = int(issu_end_pct)
+        rem_sec = max(0, int(post_sec))
+        stage = f"All {units}/{units} chassis Ready"
+    else:
+        # Infer how many chassis have effectively finished based on status + elapsed time
+        if not_active:
+            # Master failover already occurred; old Master is rebooting to rejoin
+            eff_done = max(int(done_units or 0), units - 1)
+            stage = "Old Master rebooting / rejoining"
+        else:
+            eff_done = min(int(done_units or 0), units - 1)
+            cur_idx = min(units, eff_done + 1)
+            stage = f"Chassis {cur_idx}/{units} upgrading"
+
+        # Time-based fraction within the ISSU phase, bounded cleanly by current chassis slice
+        slice_lo = eff_done / units
+        slice_hi = min(0.96, (eff_done + 0.92) / units)
+        time_frac = min(0.96, el_issu / max(expected_issu_total, 1))
+        # Blend time progress inside current chassis bounds so every poll ticks smoothly
+        if time_frac < slice_lo:
+            # Running ahead of estimate: smoothly creep within the current slice
+            rem_in_slice = max(0.0, el_issu - (eff_done * per_ch * 0.65))
+            frac = min(slice_hi, slice_lo + (rem_in_slice / max(per_ch, 1)) * (1.0 / units))
+        else:
+            frac = min(slice_hi, time_frac)
+
+        computed = int(round(issu_start_pct + frac * issu_span))
+        pct = max(int(prev_pct or 12), min(int(issu_end_pct) - 2, computed))
+
+        rem_issu = max(30, int(round(expected_issu_total - el_issu))) if el_issu < expected_issu_total else 60
+        rem_sec = rem_issu + int(post_sec)
+
+    filled = max(0, min(20, pct // 5))
+    bar = ("#" * filled) + ("-" * (20 - filled))
+    return {
+        "pct": pct,
+        "bar": bar,
+        "elapsed_str": _fmt_mmss(el_tot),
+        "eta_str": f"~{_fmt_mmss(rem_sec)}" if rem_sec > 0 else "00m00s",
+        "eta_min": max(0, int(round(rem_sec / 60.0))),
+        "stage": stage,
+    }
+
+
+def aos_progress_bar(pct: int) -> str:
+    p = max(0, min(100, int(pct or 0)))
+    filled = p // 5
+    return ("#" * filled) + ("-" * (20 - filled))
+
+
 class FilterModule:
     def filters(self):
         return {
             "aos_model_key": aos_model_key,
             "aos_version_tuple": aos_version_tuple,
             "aos_fw_needs_update": aos_fw_needs_update,
+            "aos_estimate_duration_sec": aos_estimate_duration_sec,
+            "aos_issu_per_chassis_sec": aos_issu_per_chassis_sec,
+            "aos_issu_progress": aos_issu_progress,
+            "aos_progress_bar": aos_progress_bar,
         }

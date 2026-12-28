@@ -18,12 +18,14 @@
   when: not (_qp_done | default(false) | bool)
 
 - name: "{{ poll_label | default('Quiet poll') }} status"
+  vars:
+    _ts: "{{ lookup('pipe', 'date \"+%Y-%m-%d %H:%M:%S\"') }}"
   ansible.builtin.debug:
     msg: >-
       {{
-        (poll_label | default('Poll')) ~ ' ready (attempt ' ~ poll_idx ~ '/' ~ (poll_retries | default(8)) ~ ')'
+        _ts ~ ' | ' ~ inventory_hostname ~ ' | ' ~ (poll_label | default('Poll')) ~ ' ready (attempt ' ~ poll_idx ~ '/' ~ (poll_retries | default(8)) ~ ')'
         if (_qp_done | default(false) | bool)
-        else ('Waiting: ' ~ (poll_label | default('check')) ~ ' not ready yet (attempt ' ~ poll_idx ~ '/' ~ (poll_retries | default(8)) ~ '), retrying in ' ~ (poll_delay | default(15)) ~ 's')
+        else (_ts ~ ' | ' ~ inventory_hostname ~ ' | Waiting: ' ~ (poll_label | default('check')) ~ ' not ready yet (attempt ' ~ poll_idx ~ '/' ~ (poll_retries | default(8)) ~ '), retrying in ' ~ (poll_delay | default(15)) ~ 's')
       }}
   when: not (_qp_reported | default(false) | bool)
 

@@ -207,3 +207,52 @@ def test_issu_poe_and_unp_regexes_match_aos8_cli_output():
         ("1/1/3", "02:00:00:00:00:11"),
         ("1/1/37", "02:00:00:00:00:12"),
     ]
+
+
+def test_empirical_duration_and_smooth_monotonic_issu_progress(tmp_path: Path):
+    plug = load_module("aos_model_prog", PLUGIN)
+    sr = load_module("summarize_reports_prog_aos8", SCRIPTS / "summarize_reports.py")
+
+    # Reload duration estimates scale with platform, VC size, and U-Boot staging
+    t_6560_1 = plug.aos_estimate_duration_sec("OS6560", 1, "reload", False, False)
+    t_6560_2_ub = plug.aos_estimate_duration_sec("OS6560", 2, "reload", True, False)
+    t_6360_2_ub = plug.aos_estimate_duration_sec("OS6360", 2, "reload", True, False)
+    assert 900 <= t_6560_1 <= 1150
+    assert t_6560_2_ub > t_6560_1
+    assert t_6360_2_ub > t_6560_2_ub
+
+    # ISSU duration estimates distinguish 8.8->8.9 first hop from 8.10->8.11
+    t_6900_88 = plug.aos_estimate_duration_sec("OS6900_SB", 2, "issu", False, False, "8.8.56.R02")
+    t_6900_810 = plug.aos_estimate_duration_sec("OS6900_SB", 2, "issu", False, False, "8.10.102.R01")
+    assert t_6900_88 > t_6900_810
+
+    # ISSU progress advances smoothly across polls and NEVER jumps prematurely to 95% on failover
+    prev = 12
+    pcts = []
+    # First chassis upgrading (30s..300s)
+    for el in (30, 90, 150, 210, 270):
+        p = plug.aos_issu_progress(el, 2, 0, 1, False, False, prev, 330, 410, el + 60)
+        assert p["pct"] >= prev
+        prev = p["pct"]
+        pcts.append(prev)
+    assert pcts[-1] > pcts[0]  # smoothly advancing, not stuck at 22%!
+    assert pcts[-1] < 45
+
+    # Master failover: ISSU not active, only 1/2 Ready -> should stay ~42-68%, NOT jump to 95%!
+    p_failover = plug.aos_issu_progress(360, 2, 1, 0, True, False, prev, 330, 410, 420)
+    assert 40 <= p_failover["pct"] <= 68
+    assert p_failover["pct"] >= prev
+
+    # All 2/2 Ready -> hands off cleanly at 72%
+    p_done = plug.aos_issu_progress(600, 2, 2, 0, True, True, p_failover["pct"], 330, 410, 660)
+    assert p_done["pct"] == 72
+
+    # Progress parser handles new bar format
+    plog = tmp_path / "sw-core-01_upgrade_progress.log"
+    plog.write_text(
+        "2026-12-28 14:46:49 [#########-----------]  47% | Elapsed 06m37s | ETA ~11m40s | sw-core-01 | Old Master rebooting\n",
+        encoding="utf-8",
+    )
+    parsed = sr.parse_progress(plog)
+    assert parsed["pct"] == 47
+    assert parsed["msg"] == "Old Master rebooting"

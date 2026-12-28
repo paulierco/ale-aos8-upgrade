@@ -1,14 +1,45 @@
-# Append a timestamped progress line (with optional ETA) for a host during upgrade.
+# Append and display a unified timestamped progress line with Elapsed & empirical ETA.
 # Tail live: tail -f ./reports/<host>_upgrade_progress.log
 - name: "Log upgrade progress {{ progress_pct }}% for {{ inventory_hostname }}"
   ansible.builtin.shell: >-
     mkdir -p "{{ reports_dir | default(playbook_dir ~ '/reports') }}" &&
-    printf '%s [%3s%%]%s %s | %s\n'
-    "$(date '+%Y-%m-%d %H:%M:%S')"
-    "{{ progress_pct }}"
-    "{{ (' | ETA ~' ~ (((total_eta_min | int) * (100 - (progress_pct | int)) / 100) | round(0) | int) ~ 'm') if (total_eta_min is defined and (progress_pct | int) < 100) else (' | ETA 0m' if ((progress_pct | int) >= 100) else '') }}"
-    "{{ inventory_hostname }}"
-    "{{ progress_msg }}"
-    >> "{{ reports_dir | default(playbook_dir ~ '/reports') }}/{{ inventory_hostname }}_upgrade_progress.log"
+    NOW_TS="$(date '+%Y-%m-%d %H:%M:%S')" &&
+    NOW_EP="$(date '+%s')" &&
+    START_EP="{{ upgrade_start_epoch | default(0) | int }}" &&
+    EST_SEC="{{ total_eta_sec | default((total_eta_min | default(0) | int) * 60) | int }}" &&
+    PCT="{{ progress_pct | int }}" &&
+    if [ "$START_EP" -gt 0 ] && [ "$NOW_EP" -ge "$START_EP" ]; then
+      EL=$((NOW_EP - START_EP));
+      EL_STR="$(printf ' | Elapsed %02dm%02ds' $((EL / 60)) $((EL % 60)))";
+    else
+      EL=0;
+      EL_STR="";
+    fi &&
+    if [ "$PCT" -ge 100 ]; then
+      ETA_STR=" | ETA 00m00s";
+    elif [ "$EST_SEC" -gt 0 ]; then
+      REM_BY_PCT=$(( (EST_SEC * (100 - PCT)) / 100 ));
+      if [ "$EL" -gt 0 ] && [ "$EST_SEC" -gt "$EL" ]; then
+        REM_BY_EL=$(( EST_SEC - EL ));
+        REM=$(( (REM_BY_PCT + REM_BY_EL) / 2 ));
+      else
+        REM="$REM_BY_PCT";
+      fi;
+      [ "$REM" -lt 0 ] && REM=0;
+      ETA_STR="$(printf ' | ETA ~%02dm%02ds' $((REM / 60)) $((REM % 60)))";
+    else
+      ETA_STR="";
+    fi &&
+    FILLED=$((PCT / 5)) &&
+    BAR="$(printf '%*s' "$FILLED" '' | tr ' ' '#')$(printf '%*s' $((20 - FILLED)) '' | tr ' ' '-')" &&
+    LINE="$(printf '%s [%s] %3d%%%s%s | %s | %s' "$NOW_TS" "$BAR" "$PCT" "$EL_STR" "$ETA_STR" "{{ inventory_hostname }}" "{{ progress_msg }}")" &&
+    printf '%s\n' "$LINE" >> "{{ reports_dir | default(playbook_dir ~ '/reports') }}/{{ inventory_hostname }}_upgrade_progress.log" &&
+    printf '%s\n' "$LINE"
   delegate_to: localhost
   changed_when: false
+  register: _log_progress_out
+
+- name: "[Progress {{ progress_pct }}%] {{ inventory_hostname }}"
+  ansible.builtin.debug:
+    msg: "{{ _log_progress_out.stdout }}"
+  when: not (progress_quiet | default(false) | bool)

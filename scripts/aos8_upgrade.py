@@ -56,11 +56,48 @@ def classify_model(text: str) -> str:
     return "UNKNOWN"
 
 
-def log(path: Path, host: str, pct: int, msg: str) -> None:
+_RUN_START_TS: float = 0.0
+_RUN_EST_SEC: int = 0
+_RUN_LAST_PCT: int = 0
+
+
+def estimate_duration_sec(model_key: str, vc_count: int = 1, needs_uboot: bool = False, needs_fpga: bool = False) -> int:
+    mk = (model_key or "UNKNOWN").upper()
+    vc = max(1, int(vc_count or 1))
+    if mk == "OS6360":
+        return 1180 + max(vc - 1, 0) * 90 + (360 if needs_uboot else 0) + (120 if needs_fpga else 0)
+    if mk == "OS6560":
+        return 960 + min(max(vc - 1, 0), 1) * 110 + max(vc - 2, 0) * 30 + (140 if needs_uboot else 0) + (120 if needs_fpga else 0)
+    if mk in ("OS6860", "OS6860N"):
+        return 960 + max(vc - 1, 0) * 120 + (180 if needs_uboot else 0) + (120 if needs_fpga else 0)
+    if mk.startswith("OS6900"):
+        return 1380 + max(vc - 1, 0) * 180
+    return 1200 + max(vc - 1, 0) * 120
+
+
+def log(path: Path, host: str, pct: int, msg: str, force_pct: bool = False) -> None:
+    global _RUN_LAST_PCT
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if pct > 0 and not force_pct:
+        pct = max(_RUN_LAST_PCT, min(100, pct))
+        _RUN_LAST_PCT = pct
+    filled = max(0, min(20, pct // 5))
+    bar = ("#" * filled) + ("-" * (20 - filled))
+    el_str = ""
+    eta_str = ""
+    el = max(0, int(time.time() - _RUN_START_TS)) if _RUN_START_TS > 0 else 0
+    if _RUN_START_TS > 0:
+        el_str = f" | Elapsed {el // 60:02d}m{el % 60:02d}s"
+    if pct >= 100:
+        eta_str = " | ETA 00m00s"
+    elif _RUN_EST_SEC > 0 and pct > 0:
+        rem_pct = int(_RUN_EST_SEC * (100 - pct) / 100)
+        rem_el = max(0, _RUN_EST_SEC - el)
+        rem = (rem_pct + rem_el) // 2 if el > 0 else rem_pct
+        eta_str = f" | ETA ~{rem // 60:02d}m{rem % 60:02d}s"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
-        fh.write(f"{ts} [{pct:3d}%] {host} | {msg}\n")
+        fh.write(f"{ts} [{bar}] {pct:3d}%{el_str}{eta_str} | {host} | {msg}\n")
 
 
 def sha256_file(p: Path) -> str:
@@ -364,7 +401,11 @@ def main() -> int:
 
     matrix = load_model_matrix(Path(args.matrix))
 
-    log(plog, display_name, 0, f"Connecting SSH {args.host} ({args.mode})")
+    global _RUN_START_TS, _RUN_EST_SEC, _RUN_LAST_PCT
+    _RUN_START_TS = time.time()
+    _RUN_EST_SEC = 0
+    _RUN_LAST_PCT = 0
+    log(plog, display_name, 0, f"Connecting SSH {args.host} ({args.mode})", force_pct=True)
     c = connect_ssh(args.host, args.user, pw)
     try:
         ch, banner = open_shell(c)
@@ -445,6 +486,7 @@ def main() -> int:
         needs_uboot = bool(ub_path and ub_path.is_file() and uboot_target and fw_needs_update(pre_uboot, uboot_target, args.force_stage_fw))
         fpga_target = parse_fpga_target(fpga_path.name) if fpga_path else ""
         needs_fpga = bool(fpga_path and fpga_path.is_file() and fw_needs_update(pre_fpga, fpga_target, args.force_stage_fw))
+        _RUN_EST_SEC = estimate_duration_sec(model_key, max(len(pre_vc), 1), needs_uboot, needs_fpga)
 
         log(
             plog,

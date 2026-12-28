@@ -21,8 +21,10 @@
       changed_when: false
       register: issu_poll_raw
 
-    - name: 3d-eval. Evaluate per-chassis readiness, percentage, and ETA
+    - name: 3d-eval. Evaluate per-chassis readiness, smooth time-interpolated %, and empirical ETA
       vars:
+        now_ts: "{{ lookup('pipe', 'date \"+%Y-%m-%d %H:%M:%S\"') }}"
+        now_ep: "{{ lookup('pipe', 'date \"+%s\"') | int }}"
         poll_json: "{{ issu_poll_raw.stdout | from_json }}"
         reachable: "{{ poll_json.reachable | default(false) | bool }}"
         issu_txt: "{{ (poll_json.issu_status | default('')) | trim }}"
@@ -46,43 +48,57 @@
         all_ready: "{{ reachable and ((ready_list | length) == total_u) }}"
         partial_fail: "{{ reachable and not_active and (not all_ready) }}"
         partial_fail_streak_new: "{{ (((partial_fail_streak | default(0)) | int) + 1) if (partial_fail | bool) else 0 }}"
-        pct: >-
-          {%- if not_active and all_ready -%}
-            100
-          {%- elif not_active -%}
-            95
-          {%- else -%}
-            {{ (((done_u + (inprog_u * 0.5)) / (total_u if total_u > 0 else 1)) * 90) | round(0, 'floor') | int }}
-          {%- endif -%}
-        filled: "{{ ((pct | int) / 5) | round(0, 'floor') | int }}"
-        bar: "{{ ('#' * (filled | int)) ~ ('-' * (20 - (filled | int))) }}"
-        eta_min: >-
-          {%- if not_active and all_ready -%}
-            0
-          {%- elif not_active -%}
-            2
-          {%- else -%}
-            {{ (((total_u - done_u) - (inprog_u * 0.5)) * 5.5) | round(0, 'ceil') | int }}
-          {%- endif -%}
+        el_issu: "{{ [0, (now_ep | int) - (issu_phase_start_epoch | default(now_ep) | int)] | max }}"
+        el_tot: "{{ [0, (now_ep | int) - (upgrade_start_epoch | default(now_ep) | int)] | max }}"
+        prog: >-
+          {{
+            el_issu
+            | aos_issu_progress(
+                total_u,
+                done_u,
+                inprog_u,
+                not_active,
+                all_ready,
+                (issu_prev_pct | default(12) | int),
+                (issu_per_chassis_sec | default(330) | int),
+                410,
+                el_tot
+              )
+          }}
       ansible.builtin.set_fact:
         partial_fail_streak: "{{ partial_fail_streak_new | int }}"
         issu_ready_count: "{{ ready_list | length }}"
         issu_total_count: "{{ total_u }}"
+        issu_prev_pct: "{{ prog.pct | int }}"
         issu_complete: "{{ not_active and all_ready }}"
+        issu_poll_headline: >-
+          {{
+            now_ts ~ ' [' ~ prog.bar ~ '] ' ~ ('%3d' | format(prog.pct | int)) ~ '% | Elapsed ' ~ prog.elapsed_str ~ ' | ETA ' ~ prog.eta_str ~ ' | ' ~ inventory_hostname ~ ' | Poll ' ~ poll_idx ~ '/' ~ issu_poll_retries ~ ' | Ready ' ~ (ready_list | length) ~ '/' ~ total_u ~ ' | ' ~ prog.stage ~ ' | ' ~ chas_summary
+            if reachable else
+            now_ts ~ ' [' ~ prog.bar ~ '] ' ~ ('%3d' | format(prog.pct | int)) ~ '% | Elapsed ' ~ prog.elapsed_str ~ ' | ETA ' ~ prog.eta_str ~ ' | ' ~ inventory_hostname ~ ' | Poll ' ~ poll_idx ~ '/' ~ issu_poll_retries ~ ' | ' ~ (poll_json.reason | default('Master failover / transient SSH disconnect')) ~ ' — reconnecting in ' ~ issu_poll_delay ~ 's...'
+          }}
         issu_last_lines: >-
           {{
             [
-              '[' ~ bar ~ '] ' ~ pct ~ '% (Poll ' ~ poll_idx ~ '/' ~ issu_poll_retries ~ ') | Ready: ' ~ (ready_list | length) ~ '/' ~ total_u ~ ' | ETA: ~' ~ eta_min ~ 'm | ' ~ chas_summary
+              now_ts ~ ' [' ~ prog.bar ~ '] ' ~ ('%3d' | format(prog.pct | int)) ~ '% | Elapsed ' ~ prog.elapsed_str ~ ' | ETA ' ~ prog.eta_str ~ ' | ' ~ inventory_hostname ~ ' | Poll ' ~ poll_idx ~ '/' ~ issu_poll_retries ~ ' | Ready ' ~ (ready_list | length) ~ '/' ~ total_u ~ ' | ' ~ prog.stage ~ ' | ' ~ chas_summary
             ] + (issu_txt.splitlines())
             if reachable else
             [
-              '[Poll ' ~ poll_idx ~ '/' ~ issu_poll_retries ~ '] ' ~ (poll_json.reason | default('Master failover / transient SSH disconnect')) ~ ' — reconnecting in ' ~ issu_poll_delay ~ 's...'
+              now_ts ~ ' [' ~ prog.bar ~ '] ' ~ ('%3d' | format(prog.pct | int)) ~ '% | Elapsed ' ~ prog.elapsed_str ~ ' | ETA ' ~ prog.eta_str ~ ' | ' ~ inventory_hostname ~ ' | Poll ' ~ poll_idx ~ '/' ~ issu_poll_retries ~ ' | ' ~ (poll_json.reason | default('Master failover / transient SSH disconnect')) ~ ' — reconnecting in ' ~ issu_poll_delay ~ 's...'
             ]
           }}
 
     - name: 3d-progress. Show live ISSU chassis progress
       ansible.builtin.debug:
         msg: "{{ issu_last_lines }}"
+
+    - name: 3d-log. Append timestamped ISSU poll line to progress log
+      ansible.builtin.shell: >-
+        printf '%s\n' "{{ issu_poll_headline }}"
+        >> "{{ reports_dir }}/{{ inventory_hostname }}_upgrade_progress.log"
+      delegate_to: localhost
+      changed_when: false
+      ignore_errors: yes
 
     - name: 3d-diag. Collect ISSU failure diagnostics over fresh Paramiko SSH when partial failure is detected
       ansible.builtin.command:

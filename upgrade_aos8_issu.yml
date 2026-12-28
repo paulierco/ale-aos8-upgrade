@@ -304,11 +304,18 @@
       ignore_errors: yes
       tags: [preflight]
 
-    - name: 1g-log. Write 10% ISSU progress log
+    - name: 1g-timer. Initialize ISSU start timestamp and empirical duration estimate
+      ansible.builtin.set_fact:
+        upgrade_start_epoch: "{{ lookup('pipe', 'date \"+%s\"') | int }}"
+        issu_per_chassis_sec: "{{ detected_key | aos_issu_per_chassis_sec(current_aos_version) | int }}"
+        total_eta_sec: "{{ detected_key | aos_estimate_duration_sec([pre_vc_members | length, 1] | max, 'issu', false, false, current_aos_version) | int }}"
+      tags: [preflight]
+
+    - name: 1g-log. Log calibrated 5% ISSU pre-flight milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 10
-        progress_msg: "ISSU pre-flight passed ({{ detected_key }}, {{ current_aos_version }} -> {{ expected_aos_version }})"
+        progress_pct: 5
+        progress_msg: "ISSU pre-flight passed ({{ detected_key }}, {{ pre_vc_members | length }} VC, {{ current_aos_version }} -> {{ expected_aos_version }}, est ~{{ (total_eta_sec | int / 60) | round(0) | int }}m)"
 
     - name: 1g. Display pre-ISSU summary
       ansible.builtin.debug:
@@ -524,10 +531,10 @@
           Expected {{ img_name }} SHA-256: {{ expected_img_sha }}
           Dir listing: {{ switch_issu_check.stdout[1] }}
 
-    - name: 2f-log. Write 35% ISSU progress log
+    - name: 2f-log. Log calibrated 11% ISSU staged milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 35
+        progress_pct: 11
         progress_msg: "ISSU package staged on VC and SHA-256 verified"
 
     # =========================================================
@@ -548,11 +555,16 @@
           ansible.builtin.debug:
             msg: "ISSU initiated on {{ inventory_hostname }}; waiting for chassis-by-chassis rollout."
 
-    - name: 3a-log. Write 50% ISSU progress log
+    - name: 3a-timer. Record ISSU rollout phase start timestamp
+      ansible.builtin.set_fact:
+        issu_phase_start_epoch: "{{ lookup('pipe', 'date \"+%s\"') | int }}"
+        issu_prev_pct: 12
+
+    - name: 3a-log. Log calibrated 12% ISSU initiated milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 50
-        progress_msg: "ISSU initiated from /flash/{{ issu_dir }}; polling chassis readiness"
+        progress_pct: 12
+        progress_msg: "ISSU initiated from /flash/{{ issu_dir }}; polling chassis rollout (~{{ (issu_per_chassis_sec | int / 60) | round(1) }}m/chassis)"
 
     - name: 3b. Initial pause before polling ISSU status (allow Slave 2 reload to start)
       ansible.builtin.pause:
@@ -579,11 +591,11 @@
           - issu_complete | default(false) | bool
         fail_msg: "ISSU timed out on {{ inventory_hostname }}! Last status: {{ (issu_last_lines | default(['unknown']) | join(' | ')) }}"
 
-    - name: 3e-log. Write 75% ISSU progress log
+    - name: 3e-log. Log calibrated 72% all VC chassis Ready milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 75
-        progress_msg: "All VC chassis Ready on {{ expected_aos_version }}"
+        progress_pct: 72
+        progress_msg: "All VC chassis Ready on {{ expected_aos_version }}; certifying & restoring /flash/working"
 
     # =========================================================
     # PHASE 4: VERIFY, CERTIFY, RESTORE WORKING DIR & REPORT
@@ -716,11 +728,11 @@
           - "not ((final_sync_cmd.stdout | default([]) | join(' ')) is search('(?i)ERROR:|Invalid'))"
         fail_msg: "Final ISSU save/certify failed on {{ inventory_hostname }}: {{ final_sync_cmd.stdout | default(final_sync_cmd.msg | default('')) }}"
 
-    - name: 4e-final-log. Write 95% ISSU progress log
+    - name: 4e-final-log. Log calibrated 86% certified & synced milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 95
-        progress_msg: "Certified & synchronized on WORKING; collecting post-ISSU report"
+        progress_pct: 86
+        progress_msg: "Certified & synchronized on WORKING; settling telemetry & collecting post-ISSU report"
 
     - name: 4e-final-verify. Verify WORKING is CERTIFIED and both Flash & Running Config are SYNCHRONIZED
       ale.aos8.aos8_command:

@@ -311,12 +311,25 @@
           - "└── Baseline          : {{ reports_dir }}/.pre_{{ inventory_hostname }}.json"
       tags: [preflight]
 
-    - name: 1q-log. Write calibrated 2% progress log
+    - name: 1q-timer. Initialize upgrade start timestamp and empirical total duration estimate
+      vars:
+        vc_cnt_est: "{{ (pre_core.stdout[3] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running')) | length }}"
+        ub_norm_est: "{{ sw_profile.uboot_file | default('') | regex_search('u-boot\\.([0-9]+\\.[0-9]+)\\.(R[0-9]+)\\.([0-9]+)\\.tar\\.gz', '\\1', '\\2', '\\3') }}"
+        ub_tgt_est: "{{ (ub_norm_est[0] ~ '.' ~ ub_norm_est[2] ~ '.' ~ ub_norm_est[1]) if ub_norm_est else '' }}"
+        will_stage_ub: "{{ (sw_profile.uboot_check | default(false) | bool) and ((ub_tgt_est | length) > 0) and (sw_uboot_vers | default([]) | aos_fw_needs_update(ub_tgt_est, force_stage_fw | default(false) | bool)) }}"
+        fpga_f_est: "{{ sw_profile.fpga_file | default('') }}"
+        fpga_m_est: "{{ fpga_f_est | regex_search('v([0-9]+(?:\\.[0-9]+)*)', '\\1') }}"
+        will_stage_fpga: "{{ ((fpga_f_est | length) > 0) and (sw_fpga_vers | default([]) | aos_fw_needs_update((fpga_m_est[0] if fpga_m_est else ''), force_stage_fw | default(false) | bool)) }}"
+      ansible.builtin.set_fact:
+        upgrade_start_epoch: "{{ lookup('pipe', 'date \"+%s\"') | int }}"
+        total_eta_sec: "{{ detected_key | aos_estimate_duration_sec([vc_cnt_est | int, 1] | max, 'reload', will_stage_ub | bool, will_stage_fpga | bool) | int }}"
+      tags: [preflight]
+
+    - name: 1q-log. Log calibrated 5% pre-flight milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 2
-        total_eta_min: "{{ 27 if detected_key == 'OS6360' else (30 if detected_key in ['OS6900_NONSB', 'OS6900_SB'] else 20) }}"
-        progress_msg: "Pre-flight passed ({{ detected_key }})"
+        progress_pct: 5
+        progress_msg: "Pre-flight passed ({{ detected_key }}, est ~{{ (total_eta_sec | int / 60) | round(0) | int }}m)"
 
     - name: 2a-pre-certify. Save and certify running config before uploading new image (Appendix D Step 4)
       ale.aos8.aos8_command:
@@ -524,15 +537,11 @@
         label: "{{ item.item.path | basename | default('skipped') }}"
       when: item is not skipped
 
-    - name: 2d-progress. [Progress 25%] U-Boot / FPGA staging complete — uploading AOS image
-      ansible.builtin.debug:
-        msg: "[#####---------------] 25% | U-Boot/FPGA ready on {{ inventory_hostname }}; uploading {{ sw_profile.images | join(', ') }}"
-
-    - name: 2d-log. Write 25% progress log
+    - name: 2d-log. Log calibrated 18% staging complete milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 25
-        progress_msg: "FPGA/U-Boot staged; uploading {{ sw_profile.images | join(', ') }}"
+        progress_pct: 18
+        progress_msg: "FPGA/U-Boot ready; uploading {{ sw_profile.images | join(', ') }}"
 
     - name: 2e-pre-reset. Reset SSH connection before AOS image upload
       meta: reset_connection
@@ -616,15 +625,10 @@
       loop_control:
         label: "{{ item.item }}"
 
-    - name: 3c-progress. [Progress 45%] AOS image SHA-256 verified — initiating reload
-      ansible.builtin.debug:
-        msg: "[#########-----------] 45% | SHA-256 verified on {{ inventory_hostname }}; triggering reload"
-
-    - name: 3c-log. Write calibrated 38% progress log
+    - name: 3c-log. Log calibrated 28% SHA-256 verified milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 38
-        total_eta_min: "{{ 27 if detected_key == 'OS6360' else (30 if detected_key in ['OS6900_NONSB', 'OS6900_SB'] else 20) }}"
+        progress_pct: 28
         progress_msg: "AOS image SHA-256 verified; initiating reload"
 
     - name: 3d. Reload from working with configurable safety rollback
@@ -640,18 +644,11 @@
       delegate_to: localhost
       register: reload_out
 
-    - name: 3d-status. [Progress 60%] Reload initiated — waiting for switch to boot
-      ansible.builtin.debug:
-        msg: >-
-          [############--------] 60% | {{ reload_out.stdout | default('Reload initiated on ' ~ inventory_hostname) }}
-          | Expected boot: {{ sw_profile.reload_estimate | default('4-6 min') }}
-
-    - name: 3d-log. Write calibrated 40% progress log
+    - name: 3d-log. Log calibrated 32% reload initiated milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 40
-        total_eta_min: "{{ 27 if detected_key == 'OS6360' else (30 if detected_key in ['OS6900_NONSB', 'OS6900_SB'] else 20) }}"
-        progress_msg: "Reload initiated; expected boot {{ sw_profile.reload_estimate | default('4-6 min') }}"
+        progress_pct: 32
+        progress_msg: "{{ reload_out.stdout | default('Reload initiated') }} | Expected boot: {{ sw_profile.reload_estimate | default('4-6 min') }}"
 
     - name: 3e. Reset dead persistent SSH socket
       meta: reset_connection
@@ -665,12 +662,11 @@
       delegate_to: localhost
       ignore_errors: true
 
-    - name: 3e-log-down. Log switch went offline for reboot
+    - name: 3e-log-down. Log calibrated 40% switch offline milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 52
-        total_eta_min: "{{ 27 if detected_key == 'OS6360' else (30 if detected_key in ['OS6900_NONSB', 'OS6900_SB'] else 20) }}"
-        progress_msg: "Switch went offline (port 22 down); waiting for reboot to complete"
+        progress_pct: 40
+        progress_msg: "Switch offline (port 22 down); waiting for reboot to complete"
 
     - name: 3f. Wait for switch SSH (port 22) to come back online
       ansible.builtin.wait_for:
@@ -681,10 +677,10 @@
         state: started
       delegate_to: localhost
 
-    - name: 3f-log-up. Log SSH port 22 back online
+    - name: 3f-log-up. Log calibrated 62% SSH back online milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 65
+        progress_pct: 62
         progress_msg: "SSH port 22 back online; settling {{ post_boot_delay }}s before VC & rollback checks"
 
     - name: 3g. Settle pause for VC/daemons to finish coming up before Phase 4
@@ -824,14 +820,10 @@
           If U-Boot was updated during this run, the first reload may have rolled back to the
           old certified image; re-run the same playbook command to complete the upgrade.
 
-    - name: 4f-progress. [Progress 75%] Switch online on {{ expected_aos_version }} & rollback cleared — certifying
-      ansible.builtin.debug:
-        msg: "[###############-----] 75% | {{ inventory_hostname }} booted into {{ expected_aos_version }}; certifying & syncing flash"
-
-    - name: 4f-log. Write 75% progress log
+    - name: 4f-log. Log calibrated 72% certifying milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 75
+        progress_pct: 72
         progress_msg: "Booted {{ expected_aos_version }}; rollback cleared; certifying and syncing flash"
 
     - name: 4g. Certify running directory and sync flash across VC/CMMs
@@ -894,15 +886,10 @@
       when: extra_fw_files.files | length > 0
       ignore_errors: yes
 
-    - name: 4h-progress. [Progress 85%] Certified & synced — settling {{ post_telemetry_delay }}s before final report
-      ansible.builtin.debug:
-        msg: "[#################---] 85% | {{ inventory_hostname }} CERTIFIED & SYNCHRONIZED; waiting {{ post_telemetry_delay }}s for telemetry"
-
-    - name: 4h-log. Write calibrated 89% progress log
+    - name: 4h-log. Log calibrated 88% certified milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
-        progress_pct: 89
-        total_eta_min: "{{ 27 if detected_key == 'OS6360' else (30 if detected_key in ['OS6900_NONSB', 'OS6900_SB'] else 20) }}"
+        progress_pct: 88
         progress_msg: "CERTIFIED & SYNCHRONIZED; settling telemetry for {{ post_telemetry_delay }}s"
 
     - name: 4h-wait. Wait for PoE devices, NAC/UNP sessions, and MAC table to settle
@@ -1297,11 +1284,7 @@
         - (silent_unp_candidate_ports | default([]) | length) > 0
       ignore_errors: yes
 
-    - name: 4m-progress. [Progress 100%] Upgrade & post-checks complete
-      ansible.builtin.debug:
-        msg: "[####################] 100% | {{ inventory_hostname }} upgraded to {{ expected_aos_version }} and report saved."
-
-    - name: 4m-log. Write 100% progress log
+    - name: 4m-log. Log 100% upgrade complete milestone
       ansible.builtin.include_tasks: tasks/log_progress.yml
       vars:
         progress_pct: 100

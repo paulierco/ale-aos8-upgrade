@@ -162,9 +162,11 @@ def parse_progress(log_path: Path):
     if not lines:
         return None
     last = lines[-1]
-    hit = re.search(r"\[\s*(\d+)%\]\s*\|?\s*(?:[^|]*\|\s*)?(.*)$", last)
+    hit = re.search(r"(?:\[[#-]{10,20}\]\s*|\[\s*)(\d+)%\]?\s*\|?\s*(.*)$", last)
     if hit:
-        return {"pct": int(hit.group(1)), "msg": hit.group(2).strip(), "line": last}
+        tail = hit.group(2).strip()
+        msg = tail.split("|")[-1].strip() if "|" in tail else tail
+        return {"pct": int(hit.group(1)), "msg": msg, "line": last}
     return {"pct": None, "msg": last, "line": last}
 
 

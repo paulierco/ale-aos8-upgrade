@@ -773,16 +773,28 @@
         seconds: 10
       when: rollback_active | default(false)
 
-    - name: 4c. Verify rollback timer is cleared
-      ale.aos8.aos8_command:
-        commands:
-          - "show reload"
-      register: reload_after
-      retries: 6
-      delay: 5
-      until:
-        - reload_after is succeeded
-        - "'Rollback Scheduled' not in reload_after.stdout[0]"
+    - name: 4c-init. Reset quiet poll state for rollback timer check
+      ansible.builtin.set_fact:
+        _qp_done: false
+        _qp_reported: false
+        _qp_last: {}
+
+    - name: 4c. Verify rollback timer is cleared (quiet poll)
+      ansible.builtin.include_tasks: tasks/quiet_poll.yml
+      loop: "{{ range(1, 7) | list }}"
+      loop_control:
+        loop_var: poll_idx
+      vars:
+        poll_cmd: "show reload"
+        poll_label: "rollback timer cleared"
+        poll_expect: []
+        poll_forbid: ["Rollback Scheduled"]
+        poll_retries: 6
+        poll_delay: 5
+
+    - name: 4c-save. Store final show reload result
+      ansible.builtin.set_fact:
+        reload_after: "{{ _qp_last }}"
 
     - name: 4d. Halt if rollback timer is still scheduled
       assert:
@@ -842,17 +854,28 @@
       ansible.builtin.pause:
         seconds: 60
 
-    - name: 4g-show. Check running-directory status after certification
-      ale.aos8.aos8_command:
-        commands:
-          - "show running-directory"
-      register: cert_out
-      retries: 8
-      delay: 15
-      until:
-        - cert_out is succeeded
-        - "'CERTIFIED' in cert_out.stdout[0]"
-        - "'SYNCHRONIZED' in cert_out.stdout[0]"
+    - name: 4g-init. Reset quiet poll state for certification check
+      ansible.builtin.set_fact:
+        _qp_done: false
+        _qp_reported: false
+        _qp_last: {}
+
+    - name: 4g-show. Check running-directory status after certification (quiet poll)
+      ansible.builtin.include_tasks: tasks/quiet_poll.yml
+      loop: "{{ range(1, 9) | list }}"
+      loop_control:
+        loop_var: poll_idx
+      vars:
+        poll_cmd: "show running-directory"
+        poll_label: "CERTIFIED & SYNCHRONIZED"
+        poll_expect: ["CERTIFIED", "SYNCHRONIZED"]
+        poll_forbid: []
+        poll_retries: 8
+        poll_delay: 15
+
+    - name: 4g-save. Store final running-directory result
+      ansible.builtin.set_fact:
+        cert_out: "{{ _qp_last }}"
 
     - name: 4g-check. Assert running directory is certified and synchronized
       assert:

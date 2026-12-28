@@ -1,0 +1,40 @@
+---
+- name: "{{ poll_label | default('Quiet poll') }} (attempt {{ poll_idx }}/{{ poll_retries | default(8) }})"
+  ale.aos8.aos8_command:
+    commands:
+      - "{{ poll_cmd }}"
+  register: _qp_step
+  failed_when: false
+  when: not (_qp_done | default(false) | bool)
+
+- name: Evaluate {{ poll_label | default('poll') }} (attempt {{ poll_idx }})
+  vars:
+    _txt: "{{ (_qp_step.stdout | default(['']))[0] | default('') }}"
+    _ok_req: "{{ poll_expect | default([]) | reject('in', _txt) | list | length == 0 }}"
+    _ok_forb: "{{ poll_forbid | default([]) | select('in', _txt) | list | length == 0 }}"
+  ansible.builtin.set_fact:
+    _qp_done: "{{ (_qp_step.failed | default(true) | bool == false) and (_ok_req | bool) and (_ok_forb | bool) }}"
+    _qp_last: "{{ _qp_step }}"
+  when: not (_qp_done | default(false) | bool)
+
+- name: "{{ poll_label | default('Quiet poll') }} status"
+  ansible.builtin.debug:
+    msg: >-
+      {{
+        (poll_label | default('Poll')) ~ ' ready (attempt ' ~ poll_idx ~ '/' ~ (poll_retries | default(8)) ~ ')'
+        if (_qp_done | default(false) | bool)
+        else ('Waiting: ' ~ (poll_label | default('check')) ~ ' not ready yet (attempt ' ~ poll_idx ~ '/' ~ (poll_retries | default(8)) ~ '), retrying in ' ~ (poll_delay | default(15)) ~ 's')
+      }}
+  when: not (_qp_reported | default(false) | bool)
+
+- name: Mark {{ poll_label | default('poll') }} reported
+  ansible.builtin.set_fact:
+    _qp_reported: "{{ _qp_done | default(false) | bool }}"
+  when: _qp_done | default(false) | bool
+
+- name: Pause {{ poll_delay | default(15) }}s before next {{ poll_label | default('poll') }}
+  ansible.builtin.pause:
+    seconds: "{{ poll_delay | default(15) }}"
+  when:
+    - not (_qp_done | default(false) | bool)
+    - (poll_idx | int) < (poll_retries | default(8) | int)

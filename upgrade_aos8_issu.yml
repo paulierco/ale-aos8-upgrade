@@ -620,17 +620,28 @@
       ansible.builtin.pause:
         seconds: 45
 
-    - name: 4d. Check running-directory is CERTIFIED and SYNCHRONIZED
-      ale.aos8.aos8_command:
-        commands:
-          - "show running-directory"
-      register: cert_out
-      retries: 8
-      delay: 15
-      until:
-        - cert_out is succeeded
-        - "'CERTIFIED' in cert_out.stdout[0]"
-        - "'SYNCHRONIZED' in cert_out.stdout[0]"
+    - name: 4d-init. Reset quiet poll state for ISSU certification check
+      ansible.builtin.set_fact:
+        _qp_done: false
+        _qp_reported: false
+        _qp_last: {}
+
+    - name: 4d. Check running-directory is CERTIFIED and SYNCHRONIZED (quiet poll)
+      ansible.builtin.include_tasks: tasks/quiet_poll.yml
+      loop: "{{ range(1, 9) | list }}"
+      loop_control:
+        loop_var: poll_idx
+      vars:
+        poll_cmd: "show running-directory"
+        poll_label: "ISSU CERTIFIED & SYNCHRONIZED"
+        poll_expect: ["CERTIFIED", "SYNCHRONIZED"]
+        poll_forbid: []
+        poll_retries: 8
+        poll_delay: 15
+
+    - name: 4d-save. Store final ISSU running-directory result
+      ansible.builtin.set_fact:
+        cert_out: "{{ _qp_last }}"
 
     - name: 4e. Restore /flash/working as running directory (Appendix F Step 13)
       ale.aos8.aos8_command:
@@ -680,7 +691,7 @@
       delegate_to: localhost
       register: post_vc_clean
       when: restore_working_dir | bool
-      ignore_errors: yes
+      failed_when: false
       no_log: true
 
     - name: 4e-clean-issu-out. Show post-ISSU VC directory cleanup summary

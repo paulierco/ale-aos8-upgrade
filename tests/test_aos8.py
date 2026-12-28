@@ -138,3 +138,72 @@ def test_summarize_reports_supports_both_aos8_and_aos6_ports(tmp_path: Path):
     )
     parsed = sr.parse_report(rep)
     assert parsed["ports_down"] == ["2/1/16", "1/29"]
+
+
+def test_summarize_reports_tree_format_upgrade_and_issu(tmp_path: Path):
+    sr = load_module("summarize_reports_tree_aos8", SCRIPTS / "summarize_reports.py")
+    upg = tmp_path / "sw-access-01.txt"
+    upg.write_text(
+        "sw-access-01 — BEFORE VS. AFTER REPORT\n"
+        "├── Hardware & VC\n"
+        "│   └── VC Members    : Before = 2 (1,2) -> After = 2 (1,2)\n"
+        "├── Interfaces & Speeds\n"
+        "│   └── UP / DOWN     : Before 31 UP / 23 DOWN -> After 31 UP / 23 DOWN\n"
+        "├── PoE\n"
+        "│   ├── Powered       : Before = 5 -> After = 4\n"
+        "│   ├── PoE Lost      : 1 (1/1/27)\n"
+        "│   └── PoE New       : 0 (none)\n"
+        "├── MAC & NAC\n"
+        "│   ├── MAC Addresses : Before = 37 -> After = 35 (Missing: 13, New/Changed: 11)\n"
+        "│   └── UNP/NAC Users : Before = 29 -> After = 28 (Missing: 1, New/Changed: 0)\n",
+        encoding="utf-8",
+    )
+    p_upg = sr.parse_report(upg)
+    assert p_upg["vc_after"] == "2"
+    assert p_upg["if_before_up"] == "31" and p_upg["if_after_up"] == "31"
+    assert p_upg["if_before_down"] == "23" and p_upg["if_after_down"] == "23"
+    assert p_upg["poe_before"] == "5" and p_upg["poe_after"] == "4"
+    assert p_upg["mac_missing"] == "13" and p_upg["mac_added"] == "11"
+    assert p_upg["unp_before"] == "29" and p_upg["unp_after"] == "28"
+
+    issu_6860 = tmp_path / "sw-dist-02_issu.txt"
+    issu_6860.write_text(
+        "sw-dist-02 (8.10.102.R01 -> 8.11.162.R01) — BEFORE VS. AFTER ISSU REPORT\n"
+        "├── Hardware & VC\n"
+        "│   ├── VC Members    : Before = 2 (1,2) -> After = 2 (1,2)\n"
+        "│   └── LinkAggs UP   : Before = 12 -> After = 12\n"
+        "├── L2 / L3 & Interfaces\n"
+        "│   └── Interfaces UP : Before = 40 -> After = 40\n"
+        "├── PoE\n"
+        "│   ├── Powered       : Before = 3 -> After = 2\n"
+        "│   ├── PoE Lost      : 1 (2/1/10)\n"
+        "│   └── PoE New       : 0 (none)\n"
+        "├── UNP/NAC\n"
+        "│   └── UNP/NAC Users : Before = 8 -> After = 8 (Missing: 0, New/Changed: 0)\n",
+        encoding="utf-8",
+    )
+    p_issu = sr.parse_report(issu_6860)
+    assert p_issu["is_issu"] is True
+    assert p_issu["if_before_up"] == "40" and p_issu["if_after_up"] == "40"
+    assert p_issu["has_poe_lost_line"] is True
+    assert p_issu["poe_lost_ports"] == ["2/1/10"]
+
+
+def test_issu_poe_and_unp_regexes_match_aos8_cli_output():
+    import re
+
+    poe_out = (
+        "1/1/27   30000     4200   Powered On   Low   ON   2\n"
+        "1/1/28   30000        0   Searching    Low   ON   -\n"
+    )
+    unp_out = (
+        "1/1/3    host/WORKSTATION01.example.local   b4:e2:5b:54:c0:12   192.0.2.96   53   Trusted   Bridge   Active\n"
+        "1/1/37   00:0e:6b:12:0e:65                  00:0e:6b:12:0e:65   192.0.2.47   55   Data55    Bridge   Active\n"
+    )
+    poe_ports = re.findall(r"(?m)^\s*(\d+/\d+/\d+)\s+\d+\s+[1-9]\d*\s+Powered", poe_out)
+    unp_rows = re.findall(r"(?m)^\s*(\d+/\d+/\d+)\s+\S+\s+([0-9a-fA-F:]{17})", unp_out)
+    assert poe_ports == ["1/1/27"]
+    assert unp_rows == [
+        ("1/1/3", "b4:e2:5b:54:c0:12"),
+        ("1/1/37", "00:0e:6b:12:0e:65"),
+    ]

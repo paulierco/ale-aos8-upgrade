@@ -32,6 +32,12 @@
     _qp_reported: "{{ _qp_done | default(false) | bool }}"
   when: _qp_done | default(false) | bool
 
+- name: Reset dead SSH socket after transient poll failure (attempt {{ poll_idx }})
+  meta: reset_connection
+  when:
+    - not (_qp_done | default(false) | bool)
+    - _qp_step.failed | default(false) | bool
+
 - name: Pause {{ poll_delay | default(15) }}s before next {{ poll_label | default('poll') }}
   ansible.builtin.pause:
     seconds: "{{ poll_delay | default(15) }}"

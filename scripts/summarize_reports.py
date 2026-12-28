@@ -60,19 +60,33 @@ def parse_report(path: Path):
         return hit.group(group).strip() if hit else None
 
     data["vc_before"] = m(r"(?:VC|Stack) Members\s*:\s*Before = (\d+)")
-    data["vc_after"] = m(r"(?:VC|Stack) Members\s*:\s*Before = \d+[^|]*\| After = (\d+)")
-    data["mac_missing"] = m(r"MAC Addresses\s*:\s*Before = \d+ \| After = \d+ \(Missing: (\d+)")
-    data["mac_added"] = m(r"MAC Addresses\s*:\s*Before = \d+ (?:\||->) After = \d+ \(Missing: \d+, New/Changed: (\d+)")
-    data["if_before_up"] = m(r"Interfaces\s*:\s*Before UP = (\d+)")
-    data["if_after_up"] = m(r"Interfaces\s*:\s*Before UP = \d+(?:, DOWN = \d+)? \| After UP = (\d+)")
-    data["if_before_down"] = m(r"Interfaces\s*:\s*Before UP = \d+, DOWN = (\d+)")
-    data["if_after_down"] = m(r"After UP = \d+, DOWN = (\d+)")
-    data["poe_before"] = m(r"PoE Powered\s*:\s*Before = (\d+)")
-    data["poe_after"] = m(r"PoE Powered\s*:\s*Before = \d+ \| After = (\d+)")
+    data["vc_after"] = m(r"(?:VC|Stack) Members\s*:\s*Before = \d+(?:\s*\([^)]*\))?\s*(?:\||->)\s*After = (\d+)")
+    data["mac_missing"] = m(r"MAC Addresses\s*:\s*Before = \d+\s*(?:\||->)\s*After = \d+\s*\(Missing: (\d+)")
+    data["mac_added"] = m(r"MAC Addresses\s*:\s*Before = \d+\s*(?:\||->)\s*After = \d+\s*\(Missing: \d+, New/Changed: (\d+)")
+    data["if_before_up"] = (
+        m(r"UP / DOWN\s*:\s*Before (\d+) UP")
+        or m(r"Interfaces UP\s*:\s*Before = (\d+)")
+        or m(r"Interfaces\s*:\s*Before UP = (\d+)")
+    )
+    data["if_after_up"] = (
+        m(r"UP / DOWN\s*:\s*Before \d+ UP / \d+ DOWN\s*(?:\||->)\s*After (\d+) UP")
+        or m(r"Interfaces UP\s*:\s*Before = \d+\s*(?:\||->)\s*After = (\d+)")
+        or m(r"Interfaces\s*:\s*Before UP = \d+(?:, DOWN = \d+)?\s*(?:\||->)\s*After UP = (\d+)")
+    )
+    data["if_before_down"] = (
+        m(r"UP / DOWN\s*:\s*Before \d+ UP / (\d+) DOWN")
+        or m(r"Interfaces\s*:\s*Before UP = \d+, DOWN = (\d+)")
+    )
+    data["if_after_down"] = (
+        m(r"UP / DOWN\s*:.*After \d+ UP / (\d+) DOWN")
+        or m(r"After UP = \d+, DOWN = (\d+)")
+    )
+    data["poe_before"] = m(r"(?:PoE )?Powered\s*:\s*Before = (\d+)")
+    data["poe_after"] = m(r"(?:PoE )?Powered\s*:\s*Before = \d+\s*(?:\||->)\s*After = (\d+)")
     data["unp_before"] = m(r"UNP/NAC Users\s*:\s*Before = (\d+)")
-    data["unp_after"] = m(r"UNP/NAC Users\s*:\s*Before = \d+ \| After = (\d+)")
-    data["unp_missing"] = m(r"UNP/NAC Users\s*:\s*Before = \d+ (?:\||->) After = \d+ \(Missing: (\d+)")
-    data["unp_added"] = m(r"UNP/NAC Users\s*:\s*Before = \d+ (?:\||->) After = \d+ \(Missing: \d+, New/Changed: (\d+)")
+    data["unp_after"] = m(r"UNP/NAC Users\s*:\s*Before = \d+\s*(?:\||->)\s*After = (\d+)")
+    data["unp_missing"] = m(r"UNP/NAC Users\s*:\s*Before = \d+\s*(?:\||->)\s*After = \d+\s*\(Missing: (\d+)")
+    data["unp_added"] = m(r"UNP/NAC Users\s*:\s*Before = \d+\s*(?:\||->)\s*After = \d+\s*\(Missing: \d+, New/Changed: (\d+)")
     data["snmp"] = m(r"SNMPv3 Check\s*:\s*(.+)")
 
     access_missing = m(r"DIFF - ACCESS-PORT MAC MISSING AFTER UPGRADE \((\d+)\):")
@@ -111,10 +125,8 @@ def parse_report(path: Path):
     )
     data["has_poe_lost_line"] = pl is not None
     data["routes_missing"] = m(r"DIFF - ROUTES MISSING AFTER ISSU \((\d+)\):")
-    data["vc_before"] = m(r"(?:VC|Stack) Members\s*:\s*Before = (\d+)")
-    data["vc_after"] = m(r"(?:VC|Stack) Members\s*:\s*Before = \d+(?: \([^)]*\))? (?:\||->) After = (\d+)")
     data["lag_before"] = m(r"LinkAggs UP\s*:\s*Before = (\d+)")
-    data["lag_after"] = m(r"LinkAggs UP\s*:\s*Before = \d+ (?:\||->) After = (\d+)")
+    data["lag_after"] = m(r"LinkAggs UP\s*:\s*Before = \d+\s*(?:\||->)\s*After = (\d+)")
     data["silent_policy"] = m(r"Silent-Ports\s*:\s*(.+)")
 
     # Last silent-device remediation block (if remediation actually ran)
@@ -268,7 +280,7 @@ def build_summary(hosts, reports_dir: Path, title: str, details: bool):
                 lines.append(f"{host:<26} {status:<18} {'-':>8} {'-':>9} {'-':>8} {'-':>9} {'-':>10}")
                 continue
             silent_txt = str(len(r.get("silent_configured", []))) if r.get("silent_blocks") else "-"
-            poe_txt = "n/a" if (r.get("is_issu") or not r.get("has_poe_lost_line")) else str(len(r.get("poe_lost_ports", [])))
+            poe_txt = str(len(r.get("poe_lost_ports", []))) if r.get("has_poe_lost_line") else "n/a"
             status = "ISSU" if r.get("is_issu") else "UPGRADE"
             lines.append(
                 f"{host:<26} {status:<18} {len(r.get('ports_down', [])):>8} {poe_txt:>9} "

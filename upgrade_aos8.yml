@@ -771,7 +771,7 @@
     - name: 4b-wait. Brief pause for rollback timer cancel to settle
       ansible.builtin.pause:
         seconds: 10
-      when: rollback_active | default(false)
+      when: "'Rollback Scheduled' in (reload_before.stdout[0] | default(''))"
 
     - name: 4c-init. Reset quiet poll state for rollback timer check
       ansible.builtin.set_fact:

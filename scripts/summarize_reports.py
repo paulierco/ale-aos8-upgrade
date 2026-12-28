@@ -89,7 +89,7 @@ def parse_report(path: Path):
         for line in tail.splitlines():
             if line.startswith(("DIFF -", "----", "====", "# BEGIN", "# END")):
                 break
-            pm = re.match(r"\s*[-+]\s*(\d+/\d+/\d+)", line)
+            pm = re.match(r"\s*[-+]\s*(\d+/\d+(?:/\d+)?)", line)
             if pm:
                 ports.append(pm.group(1))
         return ports

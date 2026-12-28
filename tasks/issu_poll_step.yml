@@ -84,28 +84,44 @@
       ansible.builtin.debug:
         msg: "{{ issu_last_lines }}"
 
-    - name: 3d-diag. Collect ISSU failure diagnostics when partial failure is detected
-      ale.aos8.aos8_command:
-        commands:
-          - "show issu status"
-          - "show virtual-chassis topology"
-          - "show virtual-chassis vf-link"
-          - "show log swlog | grep -i issu"
-      vars:
-        ansible_command_timeout: 45
-      register: issu_fail_diag
+    - name: 3d-diag. Collect ISSU failure diagnostics over fresh Paramiko SSH when partial failure is detected
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python | default('python3') }}"
+          - "{{ playbook_dir }}/scripts/issu_poll.py"
+          - --host
+          - "{{ ansible_host }}"
+          - --user
+          - "{{ ansible_user }}"
+          - --mode
+          - diag
+          - --timeout
+          - "25"
+      environment:
+        AOS_PASSWORD: "{{ ansible_password }}"
+      delegate_to: localhost
+      changed_when: false
+      register: issu_fail_diag_raw
       ignore_errors: yes
       when:
         - "(partial_fail_streak | default(0) | int) >= 12"
 
     - name: 3d-fail. Abort if ISSU became inactive before all VC members are Ready
+      vars:
+        diag_json: "{{ (issu_fail_diag_raw.stdout | from_json) if (issu_fail_diag_raw is defined and (issu_fail_diag_raw.stdout | default('') | length) > 0) else {} }}"
+        diag_text: >-
+          {{
+            (diag_json.outputs | join(' || '))
+            if (diag_json.reachable | default(false) | bool)
+            else (diag_json.reason | default(issu_fail_diag_raw.msg | default('diagnostics unavailable')))
+          }}
       ansible.builtin.fail:
         msg: >-
           ISSU FAILED/INCOMPLETE on {{ inventory_hostname }}: ISSU status is 'not active'
           but only {{ issu_ready_count | default(0) }}/{{ issu_total_count | default('?') }} chassis are Ready
           (detected on {{ partial_fail_streak }}/12 consecutive polls).
           Last poll output: {{ issu_last_lines | join(' || ') }}.
-          Diagnostics: {{ (issu_fail_diag.stdout | join(' || ')) if (issu_fail_diag.stdout is defined) else (issu_fail_diag.msg | default('diagnostics unavailable')) }}
+          Diagnostics: {{ diag_text }}
       when:
         - "(partial_fail_streak | default(0) | int) >= 12"
 

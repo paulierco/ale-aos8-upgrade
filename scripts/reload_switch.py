@@ -27,6 +27,12 @@ def read_until(sh, patterns, timeout=45):
     return buf
 
 
+def build_reload_command(rollback_timeout: int) -> str:
+    if rollback_timeout > 0:
+        return f"reload from working rollback-timeout {rollback_timeout}"
+    return "reload from working no rollback-timeout"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", required=True)
@@ -40,11 +46,11 @@ def main():
 
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    c.connect(args.host, username=args.user, password=args.password, timeout=20)
+    c.connect(args.host, username=args.user, password=args.password, timeout=20, look_for_keys=False, allow_agent=False)
     sh = c.invoke_shell(width=200, height=50)
     read_until(sh, [r">\s*$", r"#\s*$"], timeout=15)
 
-    cmd = f"reload from working rollback-timeout {args.rollback_timeout}"
+    cmd = build_reload_command(args.rollback_timeout)
     sh.send(cmd + "\n")
     out1 = read_until(sh, [r"Confirm Activate", r"confirm new schedule", r"ERROR", r"Invalid"], timeout=45)
     if re.search(r"ERROR|Invalid|already scheduled", out1, re.I):
@@ -57,7 +63,8 @@ def main():
     sh.send("y\n")
     read_until(sh, [r"verify and copy", r"reloading", r"Rebooting", r"closed"], timeout=30)
     c.close()
-    print(f"Reload initiated cleanly on {args.host} (rollback-timeout={args.rollback_timeout}m).")
+    mode_desc = f"rollback-timeout={args.rollback_timeout}m" if args.rollback_timeout > 0 else "no rollback-timeout"
+    print(f"Reload initiated cleanly on {args.host} ({mode_desc}).")
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ try:
 except ImportError:
     yaml = None
 
-PROMPT_RE = re.compile(r"(?:->|[A-Za-z0-9._-]+>)\s*$")
+PROMPT_RE = re.compile(r"(?:->|[A-Za-z0-9._:/@-]+[>#])\s*$")
 MODEL_RULES = (
     ("OS6360", r"OS6360"),
     ("OS6560", r"OS6560"),
@@ -72,8 +72,44 @@ def sha256_file(p: Path) -> str:
 
 
 def parse_version_tuple(ver: str) -> tuple[int, ...]:
-    nums = [int(n) for n in re.findall(r"\d+", ver or "")]
-    return tuple(nums) if nums else (0,)
+    """Parse ALE AOS/U-Boot/FPGA version into a semantically comparable tuple.
+
+    Release train (R04 > R01) outranks build number so 8.10.105.R04 > 8.10.115.R01
+    and 8.11.114.R01 > 8.10.105.R04.
+    """
+    s = (ver or "").strip()
+    if not s:
+        return (0, 0, 0, 0, 0)
+    m4 = re.search(r"(\d+)\.(\d+)\.(\d+)\.(\d+)\.R(\d+)", s, re.I)
+    if m4:
+        return (int(m4.group(1)), int(m4.group(2)), int(m4.group(3)), int(m4.group(5)), int(m4.group(4)))
+    m3 = re.search(r"(\d+)\.(\d+)\.(\d+)\.R(\d+)", s, re.I)
+    if m3:
+        return (int(m3.group(1)), int(m3.group(2)), 0, int(m3.group(4)), int(m3.group(3)))
+    mr = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?\.R(\d+)(?:\.(\d+))?", s, re.I)
+    if mr:
+        return (
+            int(mr.group(1)),
+            int(mr.group(2)),
+            int(mr.group(3) or 0),
+            int(mr.group(4)),
+            int(mr.group(5) or 0),
+        )
+    nums = [int(n) for n in re.findall(r"\d+", s)]
+    return tuple(nums) if nums else (0, 0, 0, 0, 0)
+
+
+def fw_needs_update(current_vers: list[str], target_ver: str, force: bool = False) -> bool:
+    """Return True only when U-Boot/FPGA is missing, outdated (< target), or mismatched across VC."""
+    if force or not target_ver or not current_vers:
+        return True
+    t_tup = parse_version_tuple(target_ver)
+    parsed = [parse_version_tuple(v) for v in current_vers]
+    if any(p < t_tup for p in parsed):
+        return True
+    if len(set(parsed)) > 1 and any(p <= t_tup for p in parsed):
+        return True
+    return False
 
 
 def is_default_password_risk(user: str, password: str, banner: str, target_version: str) -> tuple[bool, str]:
@@ -116,6 +152,15 @@ def parse_vc_members(txt: str) -> list[str]:
 
 def parse_uboot_vers(txt: str) -> list[str]:
     return sorted(set(re.findall(r"(?i)u-?boot[^\n:]*:\s*([0-9A-Za-z._-]+)", txt or "")))
+
+
+def parse_fpga_vers(txt: str) -> list[str]:
+    return sorted(set(re.findall(r"(?i)fpga\s+version[^\n:]*:\s*([0-9A-Za-z._-]+)", txt or "")))
+
+
+def parse_fpga_target(fname: str) -> str:
+    m = re.search(r"v([0-9]+(?:\.[0-9]+)*)", fname or "", re.I)
+    return m.group(1) if m else ""
 
 
 def parse_if_up(txt: str) -> list[tuple[str, str]]:
@@ -162,7 +207,18 @@ def read_until(ch: paramiko.Channel, patterns: list[str], timeout: int = 60) -> 
 def open_shell(c: paramiko.SSHClient) -> tuple[paramiko.Channel, str]:
     ch = c.invoke_shell(width=200, height=50)
     banner = read_until(ch, [r">\s*$", r"#\s*$", r"password has expired"], timeout=15)
+    lines = [ln.strip() for ln in banner.replace("\r", "").splitlines() if ln.strip()]
+    if lines and (lines[-1].endswith(">") or lines[-1].endswith("#") or lines[-1].endswith("->")):
+        setattr(ch, "_learned_prompt_re", re.compile(re.escape(lines[-1]) + r"\s*$"))
     return ch, banner
+
+
+def _matches_prompt(ch: paramiko.Channel, line: str) -> bool:
+    s = line.rstrip()
+    if PROMPT_RE.search(s):
+        return True
+    learned = getattr(ch, "_learned_prompt_re", None)
+    return bool(learned and learned.search(s))
 
 
 def run_cmd(
@@ -190,7 +246,7 @@ def run_cmd(
                 confirmed = True
                 continue
             lines = [ln for ln in buf.splitlines() if ln.strip()]
-            if len(lines) >= 2 and PROMPT_RE.search(lines[-1]):
+            if len(lines) >= 2 and _matches_prompt(ch, lines[-1]):
                 if not confirm_y or confirmed or not re.search(r"Confirm", buf, re.I):
                     return buf
         elif ch.closed or ch.exit_status_ready():
@@ -290,6 +346,8 @@ def main() -> int:
     ap.add_argument("--reports-dir", default=str(repo_root / "reports"))
     ap.add_argument("--rollback-timeout", type=int, default=15)
     ap.add_argument("--settle-seconds", type=int, default=60)
+    ap.add_argument("--no-auto-cleanup-flash", action="store_true", help="Disable automatic cleanup of /flash/*.log, *.tar, /flash/pmd when free space < 250 MB")
+    ap.add_argument("--force-stage-fw", action="store_true", help="Force U-Boot and FPGA staging even if versions meet target")
     ap.add_argument("--clean-stale-usertable", action="store_true", help="Remove stale /flash/system/userTable11 when upgrading from <8.11")
     ap.add_argument("--allow-default-password", action="store_true", help="Bypass default admin/switch lockout pre-flight gate")
     args = ap.parse_args()
@@ -335,6 +393,7 @@ def main() -> int:
 
         pre_vc = parse_vc_members(vc_out)
         pre_uboot = parse_uboot_vers(hw_out)
+        pre_fpga = parse_fpga_vers(hw_out)
         pre_if_up = parse_if_up(if_out)
         pre_poe: list[str] = []
         if re.search(r"OS6[0-9]{3}E?-(P|PH)", sys_out):
@@ -354,6 +413,14 @@ def main() -> int:
             print(json.dumps({"ok": True, "skipped": True, "version": cur_ver}))
             return 0
 
+        if free_bytes < 262144000 and args.mode == "upgrade" and not args.no_auto_cleanup_flash:
+            log(plog, display_name, 8, f"Low flash ({free_bytes//1048576} MB < 250 MB) — cleaning old *.log, *.tar, /flash/pmd")
+            for cleanup_cmd in ("rm /flash/*.log", "rm /flash/*.tar", "rm /flash/pmd/*.*", "rm /flash/pmd/work/*.*"):
+                run_cmd(ch, cleanup_cmd, timeout=30, log_path=plog, host=display_name, pct=8)
+            free_out = run_cmd(ch, "freespace", log_path=plog, host=display_name, pct=8)
+            m_free = re.search(r"/flash\s+(\d+)\s+bytes free", free_out)
+            free_bytes = int(m_free.group(1)) if m_free else 0
+
         if free_bytes < 262144000:
             raise RuntimeError(f"Low flash: {free_bytes} bytes < 250 MB")
         if re.search(r"8\.([1-5]\.|6\.\d+\.R01)", sys_out) and re.search(r"enhanced", aaa_out, re.I):
@@ -369,11 +436,15 @@ def main() -> int:
         img_path = fw_dir / image_name
         sha_path = fw_dir / "imgsha256sum"
         ub_path = (fw_dir / uboot_name) if uboot_name else None
+        fpga_candidates = sorted(fw_dir.glob("fpga_kit*")) if fw_dir.is_dir() else []
+        fpga_path = fpga_candidates[0] if fpga_candidates else None
         if not img_path.is_file() or not sha_path.is_file():
             raise RuntimeError(f"Missing firmware file(s): {img_path} or {sha_path}")
 
         uboot_target = parse_uboot_target(uboot_name) if uboot_name else ""
-        needs_uboot = bool(ub_path and ub_path.is_file() and uboot_target and (not pre_uboot or any(v != uboot_target for v in pre_uboot)))
+        needs_uboot = bool(ub_path and ub_path.is_file() and uboot_target and fw_needs_update(pre_uboot, uboot_target, args.force_stage_fw))
+        fpga_target = parse_fpga_target(fpga_path.name) if fpga_path else ""
+        needs_fpga = bool(fpga_path and fpga_path.is_file() and fw_needs_update(pre_fpga, fpga_target, args.force_stage_fw))
 
         log(
             plog,
@@ -425,6 +496,21 @@ def main() -> int:
     local_img_sha = sha256_file(img_path)
     local_shafile_sha = sha256_file(sha_path)
 
+    fpga_staged = False
+    if needs_fpga and fpga_path:
+        fpga_sha = sha256_file(fpga_path)
+        if fpga_sha not in flash_keys:
+            sftp_upload(args.host, args.user, pw, fpga_path, f"/flash/{fpga_path.name}", plog, display_name, 20)
+        c = connect_ssh(args.host, args.user, pw)
+        try:
+            ch, _ = open_shell(c)
+            fpga_out = run_cmd(ch, f"update fpga-cpld cmm all file {fpga_path.name}", timeout=240, log_path=plog, host=display_name, pct=21)
+            if re.search(r"ERROR:|Failed|Invalid", fpga_out, re.I):
+                raise RuntimeError(f"FPGA staging error: {fpga_out}")
+            fpga_staged = True
+        finally:
+            c.close()
+
     uboot_staged = False
     if needs_uboot and ub_path:
         ub_sha = sha256_file(ub_path)
@@ -463,7 +549,11 @@ def main() -> int:
         c = connect_ssh(args.host, args.user, pw)
         try:
             ch, _ = open_shell(c)
-            cmd = f"reload from working rollback-timeout {args.rollback_timeout}"
+            cmd = (
+                f"reload from working rollback-timeout {args.rollback_timeout}"
+                if args.rollback_timeout > 0
+                else "reload from working no rollback-timeout"
+            )
             log(plog, display_name, 45, f"Reload attempt {attempt}/{max_attempts}: {cmd}")
             ch.send(cmd + "\n")
             o1 = read_until(ch, [r"Confirm Activate", r"confirm new schedule", r"ERROR", r"Invalid"], timeout=45)
@@ -485,7 +575,22 @@ def main() -> int:
             if len(pre_vc) >= 2:
                 vco = ""
                 for _ in range(18):
-                    vco = run_cmd(ch, "show virtual-chassis topology", timeout=30)
+                    try:
+                        if ch.closed:
+                            raise OSError("SSH channel closed")
+                        vco = run_cmd(ch, "show virtual-chassis topology", timeout=30)
+                        if not vco.strip():
+                            raise OSError("Empty topology response")
+                    except Exception as exc:
+                        log(plog, display_name, 66, f"VC check SSH hiccup ({exc}) — reconnecting")
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+                        time.sleep(10)
+                        c = connect_ssh(args.host, args.user, pw)
+                        ch, _ = open_shell(c)
+                        continue
                     if len(parse_vc_members(vco)) >= len(pre_vc):
                         break
                     time.sleep(10)
@@ -537,8 +642,10 @@ def main() -> int:
             raise RuntimeError(f"Not certified/synced: {d_chk}")
         log(plog, display_name, 88, "CERTIFIED & SYNCHRONIZED")
 
-        if ub_path:
+        if ub_path and uboot_staged:
             run_cmd(ch, f"rm /flash/{ub_path.name}", timeout=30, log_path=plog, host=display_name, pct=90)
+        if fpga_path and fpga_staged:
+            run_cmd(ch, f"rm /flash/{fpga_path.name}", timeout=30, log_path=plog, host=display_name, pct=90)
 
         log(plog, display_name, 92, f"Settling telemetry {args.settle_seconds}s before final report")
         time.sleep(args.settle_seconds)

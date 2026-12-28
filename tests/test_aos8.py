@@ -89,3 +89,52 @@ def test_wave_planner_leaf_first():
     nodes = ["sw-core", "sw-leaf-1", "sw-leaf-2"]
     parent_of = {"sw-leaf-1": "sw-core", "sw-leaf-2": "sw-core"}
     assert pw.compute_waves(nodes, parent_of) == [["sw-leaf-1", "sw-leaf-2"], ["sw-core"]]
+
+
+def test_ale_version_ordering_and_no_uboot_downgrade():
+    plug = load_module("aos_model_ver", PLUGIN)
+    mod = load_module("aos8_upgrade_ver", SCRIPTS / "aos8_upgrade.py")
+
+    # R04 outranks R01 even when build number is smaller; 8.11 > 8.10
+    assert plug.aos_version_tuple("8.10.105.R04") > plug.aos_version_tuple("8.10.115.R01")
+    assert plug.aos_version_tuple("8.11.114.R01") > plug.aos_version_tuple("8.10.105.R04")
+    assert mod.parse_version_tuple("8.10.105.R04") > mod.parse_version_tuple("8.10.115.R01")
+    assert mod.parse_version_tuple("8.11.114.R01") > mod.parse_version_tuple("8.10.105.R04")
+
+    # Never downgrade uniform newer U-Boot (e.g. 8.11.114.R01 -> 8.10.105.R04)
+    assert plug.aos_fw_needs_update(["8.11.114.R01"], "8.10.105.R04") is False
+    assert mod.fw_needs_update(["8.11.114.R01"], "8.10.105.R04") is False
+    # Exact match needs no update
+    assert plug.aos_fw_needs_update(["8.10.105.R04"], "8.10.105.R04") is False
+    # Older train (8.10.115.R01 < 8.10.105.R04) DOES need update
+    assert plug.aos_fw_needs_update(["8.10.115.R01"], "8.10.105.R04") is True
+    assert mod.fw_needs_update(["8.10.115.R01"], "8.10.105.R04") is True
+    # Mismatched VC chassis (one old, one current) DOES need update
+    assert plug.aos_fw_needs_update(["8.11.114.R01", "8.10.42.R02"], "8.11.114.R01") is True
+    # Force override always triggers update
+    assert plug.aos_fw_needs_update(["8.11.114.R01"], "8.10.105.R04", force=True) is True
+
+
+def test_reload_switch_zero_rollback_timeout():
+    rel = load_module("reload_switch_test", SCRIPTS / "reload_switch.py")
+    assert rel.build_reload_command(15) == "reload from working rollback-timeout 15"
+    assert rel.build_reload_command(0) == "reload from working no rollback-timeout"
+
+
+def test_summarize_reports_supports_both_aos8_and_aos6_ports(tmp_path: Path):
+    sr = load_module("summarize_reports_aos8", SCRIPTS / "summarize_reports.py")
+    rep = tmp_path / "sw-dist-01.txt"
+    rep.write_text(
+        "BEFORE VS. AFTER REPORT: sw-dist-01\n"
+        "VC Members    : Before = 2 | After = 2\n"
+        "Interfaces    : Before UP = 20, DOWN = 4 | After UP = 18, DOWN = 6\n"
+        "PoE Powered   : Before = 4 | After = 4\n"
+        "PoE Lost      : 0 (none)\n"
+        "PoE New       : 0 (none)\n"
+        "DIFF - PORTS DOWN AFTER UPGRADE (2):\n"
+        "  - 2/1/16\n"
+        "  - 1/29\n",
+        encoding="utf-8",
+    )
+    parsed = sr.parse_report(rep)
+    assert parsed["ports_down"] == ["2/1/16", "1/29"]

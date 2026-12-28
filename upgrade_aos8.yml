@@ -114,17 +114,16 @@
         uboot_norm: "{{ sw_profile.uboot_file | default('') | regex_search('u-boot\\.([0-9]+\\.[0-9]+)\\.(R[0-9]+)\\.([0-9]+)\\.tar\\.gz', '\\1', '\\2', '\\3') }}"
         uboot_m: "{{ sw_profile.uboot_file | default('') | regex_search('u-boot\\.(.+?)\\.tar\\.gz', '\\1') }}"
         uboot_target_ver: "{{ (uboot_norm[0] ~ '.' ~ uboot_norm[2] ~ '.' ~ uboot_norm[1]) if uboot_norm else (uboot_m[0] if uboot_m else '') }}"
-        uboot_mismatch_vers: "{{ sw_uboot_vers | default([]) | reject('equalto', uboot_target_ver) | list }}"
       ansible.builtin.debug:
         msg: >-
           WARNING on {{ inventory_hostname }}: U-Boot across chassis [{{ sw_uboot_ver | default('unknown') }}] -> {{ uboot_target_ver }}
-          (mismatch/outdated: {{ uboot_mismatch_vers | join(', ') }}) will be staged on ALL chassis.
+          will be staged on ALL chassis.
           The first reload after U-Boot activation can return to the old certified image;
           if task 4f detects a rollback, re-run the same playbook command to complete the upgrade.
       when:
         - "sw_profile.uboot_check | bool"
         - "(uboot_target_ver | length) > 0"
-        - "((sw_uboot_vers | default([]) | length) == 0) or ((uboot_mismatch_vers | length) > 0)"
+        - "sw_uboot_vers | default([]) | aos_fw_needs_update(uboot_target_ver, force_stage_fw | default(false) | bool)"
       tags: [preflight]
 
     - name: 1e. Verify local AOS image(s) and imgsha256sum exist on control node
@@ -395,8 +394,8 @@
         uboot_norm: "{{ fname | regex_search('u-boot\\.([0-9]+\\.[0-9]+)\\.(R[0-9]+)\\.([0-9]+)\\.tar\\.gz', '\\1', '\\2', '\\3') }}"
         uboot_m: "{{ fname | regex_search('u-boot\\.(.+?)\\.tar\\.gz', '\\1') }}"
         uboot_target_ver: "{{ (uboot_norm[0] ~ '.' ~ uboot_norm[2] ~ '.' ~ uboot_norm[1]) if uboot_norm else (uboot_m[0] if uboot_m else '') }}"
-        needs_fpga: "{{ (fname is match('^fpga_kit')) and ((force_stage_fw | bool) or (fpga_target_ver == '') or ((sw_fpga_vers | default([]) | length) == 0) or ((sw_fpga_vers | default([]) | reject('equalto', fpga_target_ver) | list | length) > 0)) }}"
-        needs_uboot: "{{ (fname is match('^u-boot')) and ((force_stage_fw | bool) or (uboot_target_ver == '') or ((sw_uboot_vers | default([]) | length) == 0) or ((sw_uboot_vers | default([]) | reject('equalto', uboot_target_ver) | list | length) > 0)) }}"
+        needs_fpga: "{{ (fname is match('^fpga_kit')) and (sw_fpga_vers | default([]) | aos_fw_needs_update(fpga_target_ver, force_stage_fw | bool)) }}"
+        needs_uboot: "{{ (fname is match('^u-boot')) and (sw_uboot_vers | default([]) | aos_fw_needs_update(uboot_target_ver, force_stage_fw | bool)) }}"
       ansible.netcommon.net_put:
         src: "{{ item.item.path }}"
         dest: "/flash/{{ fname }}"
@@ -424,7 +423,7 @@
             label: "{{ item.path | basename }}"
           when:
             - "(item.path | basename) is match('^fpga_kit')"
-            - "(force_stage_fw | bool) or (fpga_target_ver == '') or ((sw_fpga_vers | default([]) | length) == 0) or ((sw_fpga_vers | default([]) | reject('equalto', fpga_target_ver) | list | length) > 0)"
+            - "sw_fpga_vers | default([]) | aos_fw_needs_update(fpga_target_ver, force_stage_fw | bool)"
           register: fpga_stage_out
       rescue:
         - name: 2c-rescue-reset. Reset SSH connection after FPGA staging failure
@@ -444,7 +443,7 @@
             label: "{{ item.path | basename }}"
           when:
             - "(item.path | basename) is match('^fpga_kit')"
-            - "(force_stage_fw | bool) or (fpga_target_ver == '') or ((sw_fpga_vers | default([]) | length) == 0) or ((sw_fpga_vers | default([]) | reject('equalto', fpga_target_ver) | list | length) > 0)"
+            - "sw_fpga_vers | default([]) | aos_fw_needs_update(fpga_target_ver, force_stage_fw | bool)"
           register: fpga_stage_out
 
     - name: 2c-out. Display FPGA staging output across stack members
@@ -473,7 +472,7 @@
             label: "{{ item.path | basename }}"
           when:
             - "(item.path | basename) is match('^u-boot')"
-            - "(force_stage_fw | bool) or (uboot_target_ver == '') or ((sw_uboot_vers | default([]) | length) == 0) or ((sw_uboot_vers | default([]) | reject('equalto', uboot_target_ver) | list | length) > 0)"
+            - "sw_uboot_vers | default([]) | aos_fw_needs_update(uboot_target_ver, force_stage_fw | bool)"
           register: uboot_stage_out
       rescue:
         - name: 2d-rescue-reset. Reset SSH connection after U-Boot staging failure
@@ -494,7 +493,7 @@
             label: "{{ item.path | basename }}"
           when:
             - "(item.path | basename) is match('^u-boot')"
-            - "(force_stage_fw | bool) or (uboot_target_ver == '') or ((sw_uboot_vers | default([]) | length) == 0) or ((sw_uboot_vers | default([]) | reject('equalto', uboot_target_ver) | list | length) > 0)"
+            - "sw_uboot_vers | default([]) | aos_fw_needs_update(uboot_target_ver, force_stage_fw | bool)"
           register: uboot_stage_out
 
     - name: 2d-out. Display U-Boot staging output across stack members
@@ -673,24 +672,43 @@
       delay: 15
       until: reload_before is succeeded
 
-    - name: 4a-vc-check. Wait for all pre-upgrade VC members to rejoin BEFORE canceling rollback or certifying
+    - name: 4a-vc-check. Wait for all pre-upgrade VC members to rejoin via auto-reconnecting Paramiko poller
       vars:
         expected_vc_cnt: "{{ (pre_core.stdout[3] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running')) | length }}"
-      ale.aos8.aos8_command:
-        commands:
-          - "show virtual-chassis topology"
-      register: post_boot_vc_out
-      retries: 18
-      delay: 10
-      until:
-        - post_boot_vc_out is succeeded
-        - "(expected_vc_cnt | int) == 0 or ((post_boot_vc_out.stdout[0] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running')) | length) == (expected_vc_cnt | int)"
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python | default('python3') }}"
+          - "{{ playbook_dir }}/scripts/issu_poll.py"
+          - --host
+          - "{{ ansible_host }}"
+          - --user
+          - "{{ ansible_user }}"
+          - --mode
+          - vc-check
+          - --expected
+          - "{{ expected_vc_cnt }}"
+          - --retries
+          - "18"
+          - --delay
+          - "10"
+          - --timeout
+          - "20"
+      environment:
+        AOS_PASSWORD: "{{ ansible_password }}"
+      delegate_to: localhost
+      changed_when: false
+      register: post_boot_vc_raw
       when: "(expected_vc_cnt | int) >= 2"
+
+    - name: 4a-vc-reset. Reset persistent SSH socket after VC rejoin polling
+      meta: reset_connection
+      when: "(pre_core.stdout[3] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running')) | length >= 2"
 
     - name: 4a-vc-gate. [SAFETY GATE] Keep rollback timer active if any VC member is missing
       vars:
         expected_vc_list: "{{ pre_core.stdout[3] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running') }}"
-        actual_vc_list: "{{ post_boot_vc_out.stdout[0] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running') }}"
+        vc_res: "{{ (post_boot_vc_raw.stdout | from_json) if (post_boot_vc_raw is defined and (post_boot_vc_raw.stdout | default('') | length) > 0) else {} }}"
+        actual_vc_list: "{{ vc_res.members | default([]) }}"
       ansible.builtin.assert:
         that:
           - "(actual_vc_list | length) == (expected_vc_list | length)"
@@ -699,7 +717,7 @@
           Only {{ actual_vc_list | length }}/{{ expected_vc_list | length }} VC members are Running
           (expected: {{ expected_vc_list | join(',') }}, actual: {{ actual_vc_list | join(',') }}).
           Leaving rollback timer ACTIVE (NOT canceling reload, NOT certifying) so the stack rolls back automatically.
-          Topology: {{ post_boot_vc_out.stdout[0] | default('unknown') }}
+          Error: {{ vc_res.error | default('none') }} | Topology: {{ vc_res.topology | default('unknown') }}
       when: "(expected_vc_list | length) >= 2"
 
     - name: 4a-vc-log. Log VC rejoin check result
@@ -1113,23 +1131,24 @@
         - "sw_profile.silent_ports | default(true) | bool"
         - (silent_ports_needing_cfg | default([]) | length) > 0
       register: silent_unp_fix_out
-      retries: 3
+      retries: 8
       delay: 20
       until:
         - silent_unp_fix_out is succeeded
-        - "not ((silent_unp_fix_out.stdout | default([]) | join(' ')) is search('(?i)command blocked for system maintenance'))"
+        - "not (((silent_unp_fix_out.stdout | default([]) | join(' ')) ~ ' ' ~ (silent_unp_fix_out.msg | default(''))) is search('(?i)command blocked for system maintenance'))"
       ignore_errors: yes
 
-    - name: 4l-silent-apply-check. Assert silent-port config/save commands returned no errors
-      ansible.builtin.assert:
-        that:
-          - "silent_unp_fix_out is succeeded"
-          - "not ((silent_unp_fix_out.stdout | default([]) | join(' ')) is search('(?i)ERROR:|Invalid'))"
-        fail_msg: "Silent-port apply/certify failed on {{ inventory_hostname }}: {{ silent_unp_fix_out.stdout | default(silent_unp_fix_out.msg | default('')) }}"
+    - name: 4l-silent-apply-warn. Warn (without failing certified upgrade) if silent-port apply hit an error
+      vars:
+        silent_err_txt: "{{ ((silent_unp_fix_out.stdout | default([]) | join(' ')) ~ ' ' ~ (silent_unp_fix_out.msg | default(''))) | trim }}"
+        silent_failed: "{{ (silent_unp_fix_out is failed) or (silent_err_txt is search('(?i)ERROR:|Invalid')) }}"
+      ansible.builtin.debug:
+        msg: "WARNING: Silent-port apply/certify failed on {{ inventory_hostname }} (upgrade itself is already CERTIFIED): {{ silent_err_txt }}"
       when:
         - auto_fix_silent_unp | default(true) | bool
         - "sw_profile.silent_ports | default(true) | bool"
         - (silent_ports_needing_cfg | default([]) | length) > 0
+        - silent_failed | bool
 
     - name: 4l-silent-ping. Ping pre-upgrade IPs of silent ports to trigger egress ARP & MAC auth
       ansible.builtin.shell: >-

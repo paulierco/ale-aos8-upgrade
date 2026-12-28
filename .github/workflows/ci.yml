@@ -16,7 +16,10 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          pip install ansible-core
+          ansible-galaxy collection install -r requirements-ansible.yml
 
       - name: Compile Python scripts
         run: python -m py_compile scripts/*.py filter_plugins/*.py tests/*.py
@@ -29,6 +32,11 @@ jobs:
               yaml.safe_load(path.read_text(encoding='utf-8'))
               print(f"YAML OK: {path}")
           EOF
+
+      - name: Ansible playbook syntax check
+        run: |
+          ansible-playbook -i inventory.example.yml upgrade_aos8.yml --syntax-check
+          ansible-playbook -i inventory.example.yml upgrade_aos8_issu.yml --syntax-check
 
       - name: Run unit tests
         run: pytest -v

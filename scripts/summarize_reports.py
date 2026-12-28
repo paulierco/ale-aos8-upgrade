@@ -62,7 +62,7 @@ def parse_report(path: Path):
     data["vc_before"] = m(r"(?:VC|Stack) Members\s*:\s*Before = (\d+)")
     data["vc_after"] = m(r"(?:VC|Stack) Members\s*:\s*Before = \d+[^|]*\| After = (\d+)")
     data["mac_missing"] = m(r"MAC Addresses\s*:\s*Before = \d+ \| After = \d+ \(Missing: (\d+)")
-    data["mac_added"] = m(r"MAC Addresses\s*:\s*Before = \d+ \| After = \d+ \(Missing: \d+, New/Changed: (\d+)")
+    data["mac_added"] = m(r"MAC Addresses\s*:\s*Before = \d+ (?:\||->) After = \d+ \(Missing: \d+, New/Changed: (\d+)")
     data["if_before_up"] = m(r"Interfaces\s*:\s*Before UP = (\d+)")
     data["if_after_up"] = m(r"Interfaces\s*:\s*Before UP = \d+(?:, DOWN = \d+)? \| After UP = (\d+)")
     data["if_before_down"] = m(r"Interfaces\s*:\s*Before UP = \d+, DOWN = (\d+)")
@@ -71,8 +71,8 @@ def parse_report(path: Path):
     data["poe_after"] = m(r"PoE Powered\s*:\s*Before = \d+ \| After = (\d+)")
     data["unp_before"] = m(r"UNP/NAC Users\s*:\s*Before = (\d+)")
     data["unp_after"] = m(r"UNP/NAC Users\s*:\s*Before = \d+ \| After = (\d+)")
-    data["unp_missing"] = m(r"UNP/NAC Users\s*:\s*Before = \d+ \| After = \d+ \(Missing: (\d+)")
-    data["unp_added"] = m(r"UNP/NAC Users\s*:\s*Before = \d+ \| After = \d+ \(Missing: \d+, New/Changed: (\d+)")
+    data["unp_missing"] = m(r"UNP/NAC Users\s*:\s*Before = \d+ (?:\||->) After = \d+ \(Missing: (\d+)")
+    data["unp_added"] = m(r"UNP/NAC Users\s*:\s*Before = \d+ (?:\||->) After = \d+ \(Missing: \d+, New/Changed: (\d+)")
     data["snmp"] = m(r"SNMPv3 Check\s*:\s*(.+)")
 
     access_missing = m(r"DIFF - ACCESS-PORT MAC MISSING AFTER UPGRADE \((\d+)\):")
@@ -110,6 +110,11 @@ def parse_report(path: Path):
         else [p.strip() for p in pn.group(2).split(",") if p.strip()]
     )
     data["has_poe_lost_line"] = pl is not None
+    data["routes_missing"] = m(r"DIFF - ROUTES MISSING AFTER ISSU \((\d+)\):")
+    data["vc_before"] = m(r"(?:VC|Stack) Members\s*:\s*Before = (\d+)")
+    data["vc_after"] = m(r"(?:VC|Stack) Members\s*:\s*Before = \d+(?: \([^)]*\))? (?:\||->) After = (\d+)")
+    data["lag_before"] = m(r"LinkAggs UP\s*:\s*Before = (\d+)")
+    data["lag_after"] = m(r"LinkAggs UP\s*:\s*Before = \d+ (?:\||->) After = (\d+)")
     data["silent_policy"] = m(r"Silent-Ports\s*:\s*(.+)")
 
     # Last silent-device remediation block (if remediation actually ran)
@@ -202,40 +207,73 @@ def build_summary(hosts, reports_dir: Path, title: str, details: bool):
     silent_cfg = sum(len(r.get("silent_configured", [])) for r in reports)
     silent_rec = sum(len(r.get("silent_recovered", [])) for r in reports)
     silent_still = sum(len(r.get("silent_still_missing", [])) for r in reports)
-    poe_na = [r["host"] for r in reports if not r.get("has_poe_lost_line")]
+    issu_reports = [r for r in reports if r.get("is_issu")]
+    all_issu = bool(reports) and len(issu_reports) == len(reports)
+    poe_na = [r["host"] for r in reports if not r.get("is_issu") and not r.get("has_poe_lost_line")]
 
-    lines = [
-        "=" * 78,
-        title,
-        "=" * 78,
-        f"Hosts expected       : {total}",
-        f"Reports found        : {len(reports)} (ISSU reports: {sum(1 for r in reports if r.get('is_issu'))})",
-        f"Missing / no report  : {len(missing)}",
-        f"Hosts ports DOWN     : {len(port_down_hosts)} (total ports: {sum(len(r.get('ports_down', [])) for r in port_down_hosts)})",
-        f"Hosts PoE lost       : {len(poe_lost_hosts)} (total ports: {sum(len(r.get('poe_lost_ports', [])) for r in poe_lost_hosts)})",
-        f"Hosts access-MAC miss: {len(mac_missing_hosts)} (total rows: {sum(int(r.get('mac_access_missing') or 0) for r in mac_missing_hosts)})",
-        f"Hosts UNP/NAC missing: {len(unp_missing_hosts)} (total users: {sum(int(r.get('unp_missing') or 0) for r in unp_missing_hosts)})",
-        f"Silent remediation   : {len(silent_hosts)} host(s), {silent_cfg} port(s) configured, {silent_rec} recovered, {silent_still} still missing",
-    ]
-    if poe_na:
-        lines.append(f"PoE lost detail n/a  : {len(poe_na)} legacy report(s) without 'PoE Lost' line")
-    lines.append("")
-    lines.append(f"{'HOST':<26} {'STATUS':<18} {'PORTS_DN':>8} {'POE_LOST':>9} {'ACC_MAC':>8} {'UNP_MISS':>9} {'SILENT_FIX':>10}")
-    lines.append("-" * 98)
-    for r in sorted(rows, key=lambda x: x["host"]):
-        host = r["host"]
-        if r.get("missing"):
-            prog = r.get("progress")
-            status = f"NO REPORT {prog['pct']}%" if prog and prog.get("pct") is not None else "NO REPORT"
-            lines.append(f"{host:<26} {status:<18} {'-':>8} {'-':>9} {'-':>8} {'-':>9} {'-':>10}")
-            continue
-        silent_txt = str(len(r.get("silent_configured", []))) if r.get("silent_blocks") else "-"
-        poe_txt = str(len(r.get("poe_lost_ports", []))) if r.get("has_poe_lost_line") else "n/a"
-        status = "ISSU" if r.get("is_issu") else "UPGRADE"
-        lines.append(
-            f"{host:<26} {status:<18} {len(r.get('ports_down', [])):>8} {poe_txt:>9} "
-            f"{r.get('mac_access_missing') or '-':>8} {r.get('unp_missing') or '-':>9} {silent_txt:>10}"
-        )
+    if all_issu:
+        routes_miss_hosts = [
+            r for r in issu_reports
+            if (r.get("routes_missing") or "0").isdigit() and int(r.get("routes_missing") or 0) > 0
+        ]
+        lines = [
+            "=" * 78,
+            title,
+            "=" * 78,
+            f"Hosts expected       : {total}",
+            f"ISSU reports found   : {len(issu_reports)}",
+            f"Missing / no report  : {len(missing)}",
+            f"Hosts ports DOWN     : {len(port_down_hosts)} (total ports: {sum(len(r.get('ports_down', [])) for r in port_down_hosts)})",
+            f"Hosts routes missing : {len(routes_miss_hosts)} (total routes: {sum(int(r.get('routes_missing') or 0) for r in routes_miss_hosts)})",
+            "",
+            f"{'HOST':<32} {'STATUS':<6} {'VC':>5} {'LAG_UP':>7} {'PORTS_DN':>8} {'ROUTES_MISS':>11} {'SNMP':>6}",
+            "-" * 82,
+        ]
+        for r in sorted(rows, key=lambda x: x["host"]):
+            host = r["host"]
+            if r.get("missing"):
+                lines.append(f"{host:<32} {'MISS':<6} {'-':>5} {'-':>7} {'-':>8} {'-':>11} {'-':>6}")
+                continue
+            vc_txt = f"{r.get('vc_after') or '?'}/{r.get('vc_before') or '?'}" if r.get("vc_after") else "-"
+            lag_txt = f"{r.get('lag_after') or '?'}/{r.get('lag_before') or '?'}" if r.get("lag_after") else "-"
+            snmp_txt = (r.get("snmp") or "-").strip()
+            lines.append(
+                f"{host:<32} {'ISSU':<6} {vc_txt:>5} {lag_txt:>7} {len(r.get('ports_down', [])):>8} "
+                f"{r.get('routes_missing') or '-':>11} {snmp_txt[:6]:>6}"
+            )
+    else:
+        lines = [
+            "=" * 78,
+            title,
+            "=" * 78,
+            f"Hosts expected       : {total}",
+            f"Reports found        : {len(reports)} (ISSU reports: {len(issu_reports)})",
+            f"Missing / no report  : {len(missing)}",
+            f"Hosts ports DOWN     : {len(port_down_hosts)} (total ports: {sum(len(r.get('ports_down', [])) for r in port_down_hosts)})",
+            f"Hosts PoE lost       : {len(poe_lost_hosts)} (total ports: {sum(len(r.get('poe_lost_ports', [])) for r in poe_lost_hosts)})",
+            f"Hosts access-MAC miss: {len(mac_missing_hosts)} (total rows: {sum(int(r.get('mac_access_missing') or 0) for r in mac_missing_hosts)})",
+            f"Hosts UNP/NAC missing: {len(unp_missing_hosts)} (total users: {sum(int(r.get('unp_missing') or 0) for r in unp_missing_hosts)})",
+            f"Silent remediation   : {len(silent_hosts)} host(s), {silent_cfg} port(s) configured, {silent_rec} recovered, {silent_still} still missing",
+        ]
+        if poe_na:
+            lines.append(f"PoE lost detail n/a  : {len(poe_na)} legacy report(s) without 'PoE Lost' line")
+        lines.append("")
+        lines.append(f"{'HOST':<26} {'STATUS':<18} {'PORTS_DN':>8} {'POE_LOST':>9} {'ACC_MAC':>8} {'UNP_MISS':>9} {'SILENT_FIX':>10}")
+        lines.append("-" * 98)
+        for r in sorted(rows, key=lambda x: x["host"]):
+            host = r["host"]
+            if r.get("missing"):
+                prog = r.get("progress")
+                status = f"NO REPORT {prog['pct']}%" if prog and prog.get("pct") is not None else "NO REPORT"
+                lines.append(f"{host:<26} {status:<18} {'-':>8} {'-':>9} {'-':>8} {'-':>9} {'-':>10}")
+                continue
+            silent_txt = str(len(r.get("silent_configured", []))) if r.get("silent_blocks") else "-"
+            poe_txt = "n/a" if (r.get("is_issu") or not r.get("has_poe_lost_line")) else str(len(r.get("poe_lost_ports", [])))
+            status = "ISSU" if r.get("is_issu") else "UPGRADE"
+            lines.append(
+                f"{host:<26} {status:<18} {len(r.get('ports_down', [])):>8} {poe_txt:>9} "
+                f"{r.get('mac_access_missing') or '-':>8} {r.get('unp_missing') or '-':>9} {silent_txt:>10}"
+            )
 
     if details:
         lines.extend(["", "MISSING / NO REPORT HOSTS"])

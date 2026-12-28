@@ -19,7 +19,11 @@ jobs:
         run: |
           pip install -r requirements.txt
           pip install ansible-core
-          ansible-galaxy collection install -r requirements-ansible.yml
+          for i in 1 2 3; do
+            ansible-galaxy collection install -r requirements-ansible.yml && break
+            echo "Ansible Galaxy transient error (attempt $i/3); retrying in 10s..."
+            sleep 10
+          done
 
       - name: Compile Python scripts
         run: python -m py_compile scripts/*.py filter_plugins/*.py tests/*.py

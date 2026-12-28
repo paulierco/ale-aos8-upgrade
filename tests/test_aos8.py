@@ -197,13 +197,13 @@ def test_issu_poe_and_unp_regexes_match_aos8_cli_output():
         "1/1/28   30000        0   Searching    Low   ON   -\n"
     )
     unp_out = (
-        "1/1/3    host/WORKSTATION01.example.local   b4:e2:5b:54:c0:12   192.0.2.96   53   Trusted   Bridge   Active\n"
-        "1/1/37   00:0e:6b:12:0e:65                  00:0e:6b:12:0e:65   192.0.2.47   55   Data55    Bridge   Active\n"
+        "1/1/3    host/WORKSTATION01.example.local   02:00:00:00:00:11   192.0.2.96   100   Corp-UNP   Bridge   Active\n"
+        "1/1/37   02:00:00:00:00:12                  02:00:00:00:00:12   192.0.2.47   200   IoT-UNP    Bridge   Active\n"
     )
     poe_ports = re.findall(r"(?m)^\s*(\d+/\d+/\d+)\s+\d+\s+[1-9]\d*\s+Powered", poe_out)
     unp_rows = re.findall(r"(?m)^\s*(\d+/\d+/\d+)\s+\S+\s+([0-9a-fA-F:]{17})", unp_out)
     assert poe_ports == ["1/1/27"]
     assert unp_rows == [
-        ("1/1/3", "b4:e2:5b:54:c0:12"),
-        ("1/1/37", "00:0e:6b:12:0e:65"),
+        ("1/1/3", "02:00:00:00:00:11"),
+        ("1/1/37", "02:00:00:00:00:12"),
     ]

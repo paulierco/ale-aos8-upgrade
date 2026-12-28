@@ -444,7 +444,7 @@
         AOS_JUMP_PASSWORD: "{{ vc_jump_password }}"
       delegate_to: localhost
       register: pre_vc_clean
-      ignore_errors: yes
+      failed_when: false
       no_log: true
 
     - name: 2b-preclean-out. Show pre-ISSU VC directory cleanup summary
@@ -593,7 +593,7 @@
 
     - name: 4c-wait. Brief pause for certification and flash sync to settle
       ansible.builtin.pause:
-        seconds: 15
+        seconds: 45
 
     - name: 4d. Check running-directory is CERTIFIED and SYNCHRONIZED
       ale.aos8.aos8_command:

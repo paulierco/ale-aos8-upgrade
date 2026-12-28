@@ -840,7 +840,7 @@
 
     - name: 4g-wait. Brief pause for certification and flash sync to settle
       ansible.builtin.pause:
-        seconds: 45
+        seconds: 60
 
     - name: 4g-show. Check running-directory status after certification
       ale.aos8.aos8_command:

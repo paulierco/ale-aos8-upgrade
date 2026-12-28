@@ -20,7 +20,7 @@
     clean_stale_usertable: false      # Set true to delete stale /flash/system/userTable11 left by an earlier 8.11 rollback
     allow_default_password: false     # Set true to bypass the AOS 8.10R04+/8.11 default admin/switch lockout gate
     force_stage_fw: false             # Set true to force upload & stage FPGA/U-Boot even if installed
-    include_full_tables: false        # Set true to include full Before/After MAC & UNP tables
+    include_full_tables: true         # Include full Before/After MAC & UNP tables in report output
     auto_fix_silent_unp: false        # Optional: auto-apply UNP direction in on missing MAC-auth ports (excluded for OS6900)
     ping_silent_devices: false        # Optional: ping pre-upgrade IPs of silent ports after direction in
     snmpv3_ro_user: "{{ lookup('env', 'SNMPV3_RO_USER') | default('snmpv3ro', true) }}"
@@ -289,8 +289,26 @@
     # PHASE 2: CONFIG BACKUP, CHECKSUM SKIP & FIRMWARE TRANSFER
     # =========================================================
     - name: 1q-progress. [Progress 10%] Pre-flight gates passed & baselines saved
+      vars:
+        aos_cur: "{{ (sys_audit.stdout[0] | default('') | regex_search('[0-9]+\\.[0-9]+\\.[0-9]+\\.R[0-9]+')) | default('?', true) }}"
+        cfg_dir: "{{ 'WORKING' if ('Running configuration    : WORKING' in (sys_audit.stdout[5] | default(''))) else 'CERTIFIED' }}"
+        cfg_cert: "{{ 'CERTIFIED' if ('Certify/Restore Status   : CERTIFIED' in (sys_audit.stdout[5] | default(''))) else 'UNCERTIFIED' }}"
+        vc_list: "{{ pre_core.stdout[3] | default('') | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running') }}"
+        vc_slots: "{{ vc_list | join(', ') }}"
       ansible.builtin.debug:
-        msg: "[##------------------] 10% | Pre-flight PASSED on {{ inventory_hostname }} ({{ detected_key }})"
+        msg:
+          - "{{ inventory_hostname }} ({{ ansible_host }}) — PRE-FLIGHT PASS"
+          - "├── Hardware"
+          - "│   ├── Model Family  : {{ detected_key }} ({{ vc_list | length }} chassis: {{ vc_slots | default('?', true) }})"
+          - "│   └── Mode          : {{ 'Enhanced' if (is_enhanced_mode | default(false)) else 'Standard' }} | EVB={{ has_evb_config | default(false) }}"
+          - "├── Software"
+          - "│   ├── AOS           : {{ aos_cur }} -> {{ expected_aos_version }}"
+          - "│   ├── U-Boot        : {{ sw_uboot_ver | default('n/a', true) }}"
+          - "│   └── FPGA          : {{ sw_fpga_ver | default('n/a', true) }}"
+          - "├── State & Storage"
+          - "│   ├── Config        : {{ cfg_dir }} ({{ cfg_cert }})"
+          - "│   └── Flash Free    : {{ (((free_flash_bytes | default(0) | int) / 1048576) | round(1)) }} MB"
+          - "└── Baseline          : {{ reports_dir }}/.pre_{{ inventory_hostname }}.json"
       tags: [preflight]
 
     - name: 1q-log. Write calibrated 2% progress log
@@ -353,6 +371,8 @@
       ale.aos8.aos8_command:
         commands:
           - "configuration backup"
+      when: ((sys_audit.stdout[0] | default('') | regex_search('[0-9]+\.[0-9]+\.[0-9]+')) | default('0.0.0', true)) is version('8.7.0', '>=')
+      ignore_errors: yes
 
     - name: 2a-local-extra. Calculate local SHA-256 for discovered U-Boot and FPGA files
       ansible.builtin.stat:
@@ -569,15 +589,29 @@
           - "image integrity get-key /flash/working"
       register: switch_img_hashes
 
-    - name: 3c. Verify switch SHA-256 matches local image file(s)
+    - name: 3b-fallback. Fall back to byte-size listing when image integrity get-key is unsupported (AOS 8.6.x)
+      ale.aos8.aos8_command:
+        commands:
+          - "ls -l /flash/working"
+      when: "'Command not supported in this product' in (switch_img_hashes.stdout[0] | default(''))"
+      register: switch_img_sizes
+
+    - name: 3c. Verify switch SHA-256 (or exact byte size on AOS 8.6.x) matches local image file(s)
       assert:
         quiet: true
         that:
-          - "item.stat.checksum in switch_img_hashes.stdout[0]"
+          - >-
+            (item.stat.checksum in (switch_img_hashes.stdout[0] | default('')))
+            or (
+              'Command not supported in this product' in (switch_img_hashes.stdout[0] | default(''))
+              and (item.stat.size | string) in (switch_img_sizes.stdout[0] | default(''))
+              and item.item in (switch_img_sizes.stdout[0] | default(''))
+            )
         fail_msg: >-
-          Checksum mismatch for {{ item.item }} on {{ inventory_hostname }}!
-          Expected: {{ item.stat.checksum }}
-          Switch output: {{ switch_img_hashes.stdout[0] }}
+          Checksum/size mismatch for {{ item.item }} on {{ inventory_hostname }}!
+          Expected sha256: {{ item.stat.checksum }} (size={{ item.stat.size }})
+          Switch hash output: {{ switch_img_hashes.stdout[0] | default('') }}
+          Switch ls output: {{ switch_img_sizes.stdout[0] | default('n/a') }}
       loop: "{{ local_img_hashes.results }}"
       loop_control:
         label: "{{ item.item }}"
@@ -734,6 +768,11 @@
             answer: "y"
       when: "'Rollback Scheduled' in reload_before.stdout[0]"
 
+    - name: 4b-wait. Brief pause for rollback timer cancel to settle
+      ansible.builtin.pause:
+        seconds: 10
+      when: rollback_active | default(false)
+
     - name: 4c. Verify rollback timer is cleared
       ale.aos8.aos8_command:
         commands:
@@ -801,7 +840,7 @@
 
     - name: 4g-wait. Brief pause for certification and flash sync to settle
       ansible.builtin.pause:
-        seconds: 15
+        seconds: 45
 
     - name: 4g-show. Check running-directory status after certification
       ale.aos8.aos8_command:
@@ -1018,18 +1057,23 @@
           {{
             [
               '========================================================================',
-              'BEFORE VS. AFTER REPORT: ' ~ inventory_hostname,
-              '========================================================================',
-              'VC Members    : Before = ' ~ (pre_vc_members | length) ~ ' (' ~ (pre_vc_members | join(',')) ~ ') | After = ' ~ (post_vc_members | length) ~ ' (' ~ (post_vc_members | join(',')) ~ ')',
-              'MAC Addresses : Before = ' ~ pre_mac_cnt ~ ' | After = ' ~ post_mac_cnt ~ ' (Missing: ' ~ (mac_missing | length) ~ ', New/Changed: ' ~ (mac_added | length) ~ ')',
-              'Interfaces    : Before UP = ' ~ (pre_ports_up | length) ~ ', DOWN = ' ~ (pre_if_speeds | select('equalto', '-') | list | length) ~ ' | After UP = ' ~ (post_ports_up | length) ~ ', DOWN = ' ~ (post_if_speeds | select('equalto', '-') | list | length) ~ '',
-              'Before Speeds : 10M=' ~ (pre_if_speeds | select('equalto', '10') | list | length) ~ ', 100M=' ~ (pre_if_speeds | select('equalto', '100') | list | length) ~ ', 1G=' ~ (pre_if_speeds | select('equalto', '1000') | list | length) ~ ', 2.5G=' ~ (pre_if_speeds | select('equalto', '2500') | list | length) ~ ', 10G=' ~ (pre_if_speeds | select('equalto', '10000') | list | length) ~ ', 20G=' ~ (pre_if_speeds | select('equalto', '20000') | list | length),
-              'After Speeds  : 10M=' ~ (post_if_speeds | select('equalto', '10') | list | length) ~ ', 100M=' ~ (post_if_speeds | select('equalto', '100') | list | length) ~ ', 1G=' ~ (post_if_speeds | select('equalto', '1000') | list | length) ~ ', 2.5G=' ~ (post_if_speeds | select('equalto', '2500') | list | length) ~ ', 10G=' ~ (post_if_speeds | select('equalto', '10000') | list | length) ~ ', 20G=' ~ (post_if_speeds | select('equalto', '20000') | list | length),
-              'PoE Powered   : Before = ' ~ pre_poe_active ~ ' | After = ' ~ post_poe_active,
-              'PoE Lost      : ' ~ (poe_lost | length) ~ ' (' ~ ((poe_lost | join(', ')) if (poe_lost | length > 0) else 'none') ~ ')',
-              'PoE New       : ' ~ (poe_new | length) ~ ' (' ~ ((poe_new | join(', ')) if (poe_new | length > 0) else 'none') ~ ')',
-              'Silent-Ports  : ' ~ ('SKIPPED (OS6900 — not applicable)' if not (sw_profile.silent_ports | default(true) | bool) else ('auto-fix enabled' if (auto_fix_silent_unp | default(true) | bool) else 'disabled')),
-              'UNP/NAC Users : Before = ' ~ pre_unp_cnt ~ ' | After = ' ~ post_unp_cnt ~ ' (Missing: ' ~ (unp_missing | length) ~ ', New/Changed: ' ~ (unp_added | length) ~ ')',
+              inventory_hostname ~ ' — BEFORE VS. AFTER REPORT',
+              '├── Hardware & VC',
+              '│   └── VC Members    : Before = ' ~ (pre_vc_members | length) ~ ' (' ~ (pre_vc_members | join(',')) ~ ') -> After = ' ~ (post_vc_members | length) ~ ' (' ~ (post_vc_members | join(',')) ~ ')',
+              '├── Interfaces & Speeds',
+              '│   ├── UP / DOWN     : Before ' ~ (pre_ports_up | length) ~ ' UP / ' ~ (pre_if_speeds | select('equalto', '-') | list | length) ~ ' DOWN -> After ' ~ (post_ports_up | length) ~ ' UP / ' ~ (post_if_speeds | select('equalto', '-') | list | length) ~ ' DOWN',
+              '│   ├── Before Speeds : 10M=' ~ (pre_if_speeds | select('equalto', '10') | list | length) ~ ', 100M=' ~ (pre_if_speeds | select('equalto', '100') | list | length) ~ ', 1G=' ~ (pre_if_speeds | select('equalto', '1000') | list | length) ~ ', 2.5G=' ~ (pre_if_speeds | select('equalto', '2500') | list | length) ~ ', 10G=' ~ (pre_if_speeds | select('equalto', '10000') | list | length) ~ ', 20G=' ~ (pre_if_speeds | select('equalto', '20000') | list | length),
+              '│   └── After Speeds  : 10M=' ~ (post_if_speeds | select('equalto', '10') | list | length) ~ ', 100M=' ~ (post_if_speeds | select('equalto', '100') | list | length) ~ ', 1G=' ~ (post_if_speeds | select('equalto', '1000') | list | length) ~ ', 2.5G=' ~ (post_if_speeds | select('equalto', '2500') | list | length) ~ ', 10G=' ~ (post_if_speeds | select('equalto', '10000') | list | length) ~ ', 20G=' ~ (post_if_speeds | select('equalto', '20000') | list | length),
+              '├── PoE',
+              '│   ├── Powered       : Before = ' ~ pre_poe_active ~ ' -> After = ' ~ post_poe_active,
+              '│   ├── PoE Lost      : ' ~ (poe_lost | length) ~ ' (' ~ ((poe_lost | join(', ')) if (poe_lost | length > 0) else 'none') ~ ')',
+              '│   └── PoE New       : ' ~ (poe_new | length) ~ ' (' ~ ((poe_new | join(', ')) if (poe_new | length > 0) else 'none') ~ ')',
+              '├── MAC & NAC',
+              '│   ├── MAC Addresses : Before = ' ~ pre_mac_cnt ~ ' -> After = ' ~ post_mac_cnt ~ ' (Missing: ' ~ (mac_missing | length) ~ ', New/Changed: ' ~ (mac_added | length) ~ ')',
+              '│   └── UNP/NAC Users : Before = ' ~ pre_unp_cnt ~ ' -> After = ' ~ post_unp_cnt ~ ' (Missing: ' ~ (unp_missing | length) ~ ', New/Changed: ' ~ (unp_added | length) ~ ')',
+              '├── Post-Checks',
+              '│   └── Silent-Ports  : ' ~ ('SKIPPED (OS6900 — not applicable)' if not (sw_profile.silent_ports | default(true) | bool) else ('auto-fix enabled' if (auto_fix_silent_unp | default(true) | bool) else 'disabled')),
+              '└── Diffs',
               '------------------------------------------------------------------------',
               'DIFF - PORTS DOWN AFTER UPGRADE (' ~ (ports_went_down | length) ~ '):'
             ]

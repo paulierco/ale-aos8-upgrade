@@ -766,15 +766,18 @@
           {{
             [
               '========================================================================',
-              'BEFORE VS. AFTER ISSU REPORT: ' ~ inventory_hostname ~ ' (' ~ current_aos_version ~ ' -> ' ~ expected_aos_version ~ ')',
-              '========================================================================',
-              'VC Members    : Before = ' ~ (pre_vc | length) ~ ' (' ~ (pre_vc | join(',')) ~ ') | After = ' ~ (post_vc | length) ~ ' (' ~ (post_vc | join(',')) ~ ')',
-              'LinkAggs UP   : Before = ' ~ pre_lag_up ~ ' | After = ' ~ post_lag_up,
-              'IP Routes     : Before = ' ~ pre_routes ~ ' | After = ' ~ post_routes,
-              'Interfaces    : Before UP = ' ~ (pre_ports_up | length) ~ ' | After UP = ' ~ (post_ports_up | length),
-              'ARP Entries   : Before = ' ~ pre_arp_cnt ~ ' | After = ' ~ post_arp_cnt,
-              'MAC Addresses : Before = ' ~ pre_mac_cnt ~ ' | After = ' ~ post_mac_cnt,
-              'SNMPv3 Check  : ' ~ ('OK' if (snmp_pre_walk.rc | default(1) == 0) else 'FAILED (rc=' ~ (snmp_pre_walk.rc | default('?')) ~ ')'),
+              inventory_hostname ~ ' (' ~ current_aos_version ~ ' -> ' ~ expected_aos_version ~ ') — BEFORE VS. AFTER ISSU REPORT',
+              '├── Hardware & VC',
+              '│   ├── VC Members    : Before = ' ~ (pre_vc | length) ~ ' (' ~ (pre_vc | join(',')) ~ ') -> After = ' ~ (post_vc | length) ~ ' (' ~ (post_vc | join(',')) ~ ')',
+              '│   └── LinkAggs UP   : Before = ' ~ pre_lag_up ~ ' -> After = ' ~ post_lag_up,
+              '├── L2 / L3 & Interfaces',
+              '│   ├── Interfaces UP : Before = ' ~ (pre_ports_up | length) ~ ' -> After = ' ~ (post_ports_up | length),
+              '│   ├── IP Routes     : Before = ' ~ pre_routes ~ ' -> After = ' ~ post_routes,
+              '│   ├── ARP Entries   : Before = ' ~ pre_arp_cnt ~ ' -> After = ' ~ post_arp_cnt,
+              '│   └── MAC Addresses : Before = ' ~ pre_mac_cnt ~ ' -> After = ' ~ post_mac_cnt,
+              '├── Post-Checks',
+              '│   └── SNMPv3 Check  : ' ~ ('OK' if (snmp_pre_walk.rc | default(1) == 0) else 'FAILED (rc=' ~ (snmp_pre_walk.rc | default('?')) ~ ')'),
+              '└── Diffs',
               '------------------------------------------------------------------------',
               'DIFF - PORTS DOWN AFTER ISSU (' ~ (ports_went_down | length) ~ '):'
             ]

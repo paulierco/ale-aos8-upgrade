@@ -246,6 +246,31 @@
       ignore_errors: yes
       tags: [preflight]
 
+    - name: 1e-poe. Collect pre-ISSU PoE status per active chassis (OS6860/OS6860N PoE only)
+      ale.aos8.aos8_command:
+        commands:
+          - "show lanpower slot {{ item }}/1"
+      loop: >-
+        {{
+          pre_core.stdout[2] | default('')
+          | regex_findall('(?m)^\s*(\d+)\s+(?:Master|Slave|Idle|PassThrough)\s+Running\+?')
+        }}
+      when:
+        - detected_key in ['OS6860', 'OS6860N']
+        - sys_audit.stdout[0] is search('OS6860[EN]?-(P|PH)')
+      register: pre_issu_poe
+      ignore_errors: yes
+      tags: [preflight]
+
+    - name: 1e-unp. Collect pre-ISSU UNP/NAC user table (OS6860/OS6860N only)
+      ale.aos8.aos8_command:
+        commands:
+          - "show unp user"
+      when: detected_key in ['OS6860', 'OS6860N']
+      register: pre_issu_unp
+      ignore_errors: yes
+      tags: [preflight]
+
     - name: 1f. Save pre-ISSU baseline snapshot to local disk
       ansible.builtin.copy:
         dest: "{{ reports_dir }}/.pre_issu_{{ inventory_hostname }}.json"
@@ -731,6 +756,29 @@
       register: post_core
       ignore_errors: yes
 
+    - name: 4i-poe. Collect post-ISSU PoE status per active chassis (OS6860/OS6860N PoE only)
+      ale.aos8.aos8_command:
+        commands:
+          - "show lanpower slot {{ item }}/1"
+      loop: >-
+        {{
+          post_core.stdout[2] | default('')
+          | regex_findall('(?m)^\s*(\d+)\s+(?:Master|Slave|Idle|PassThrough)\s+Running\+?')
+        }}
+      when:
+        - detected_key in ['OS6860', 'OS6860N']
+        - sys_audit.stdout[0] is search('OS6860[EN]?-(P|PH)')
+      register: post_issu_poe
+      ignore_errors: yes
+
+    - name: 4i-unp. Collect post-ISSU UNP/NAC user table (OS6860/OS6860N only)
+      ale.aos8.aos8_command:
+        commands:
+          - "show unp user"
+      when: detected_key in ['OS6860', 'OS6860N']
+      register: post_issu_unp
+      ignore_errors: yes
+
     - name: 4j-build. Build Before vs. After Core/ToR ISSU report
       vars:
         pre_vc: "{{ (pre_core.stdout[2] | default('')) | regex_findall('(?m)^\\s*(\\d+)\\s+(?:Master|Slave|Idle|PassThrough)\\s+Running\\+?') }}"
@@ -761,6 +809,18 @@
         post_route_lines: "{{ post_route_rows | map('join', ' -> ') | list }}"
         routes_missing: "{{ pre_route_lines | difference(post_route_lines) }}"
         routes_added: "{{ post_route_lines | difference(pre_route_lines) }}"
+        issu_has_poe: "{{ (detected_key in ['OS6860', 'OS6860N']) and (sys_audit.stdout[0] is search('OS6860[EN]?-(P|PH)')) }}"
+        issu_has_unp: "{{ detected_key in ['OS6860', 'OS6860N'] }}"
+        pre_poe_raw: "{{ (pre_issu_poe.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | map('first') | list) | join('\\n') }}"
+        post_poe_raw: "{{ (post_issu_poe.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | map('first') | list) | join('\\n') }}"
+        pre_poe_ports: "{{ pre_poe_raw | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+(?:ON|Powered|Active)\\b') | unique | sort }}"
+        post_poe_ports: "{{ post_poe_raw | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+(?:ON|Powered|Active)\\b') | unique | sort }}"
+        poe_lost: "{{ pre_poe_ports | difference(post_poe_ports) }}"
+        poe_new: "{{ post_poe_ports | difference(pre_poe_ports) }}"
+        pre_unp_rows: "{{ (pre_issu_unp.stdout[0] | default('')) | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+([0-9a-fA-F:]{17})') | map('join', ' | ') | unique | sort }}"
+        post_unp_rows: "{{ (post_issu_unp.stdout[0] | default('')) | regex_findall('(?m)^\\s*(\\d+/\\d+/\\d+)\\s+([0-9a-fA-F:]{17})') | map('join', ' | ') | unique | sort }}"
+        unp_missing: "{{ pre_unp_rows | difference(post_unp_rows) }}"
+        unp_added: "{{ post_unp_rows | difference(pre_unp_rows) }}"
       ansible.builtin.set_fact:
         issu_report_lines: >-
           {{
@@ -776,7 +836,23 @@
               '│   ├── ARP Entries   : Before = ' ~ pre_arp_cnt ~ ' -> After = ' ~ post_arp_cnt,
               '│   └── MAC Addresses : Before = ' ~ pre_mac_cnt ~ ' -> After = ' ~ post_mac_cnt,
               '├── Post-Checks',
-              '│   └── SNMPv3 Check  : ' ~ ('OK' if (snmp_pre_walk.rc | default(1) == 0) else 'FAILED (rc=' ~ (snmp_pre_walk.rc | default('?')) ~ ')'),
+              '│   └── SNMPv3 Check  : ' ~ ('OK' if (snmp_pre_walk.rc | default(1) == 0) else 'FAILED (rc=' ~ (snmp_pre_walk.rc | default('?')) ~ ')')
+            ]
+            + (
+              [
+                '├── PoE',
+                '│   ├── Powered       : Before = ' ~ (pre_poe_ports | length) ~ ' -> After = ' ~ (post_poe_ports | length),
+                '│   ├── PoE Lost      : ' ~ (poe_lost | length) ~ ' (' ~ ((poe_lost | join(', ')) if (poe_lost | length > 0) else 'none') ~ ')',
+                '│   └── PoE New       : ' ~ (poe_new | length) ~ ' (' ~ ((poe_new | join(', ')) if (poe_new | length > 0) else 'none') ~ ')'
+              ] if (issu_has_poe | bool) else []
+            )
+            + (
+              [
+                '├── UNP/NAC',
+                '│   └── UNP/NAC Users : Before = ' ~ (pre_unp_rows | length) ~ ' -> After = ' ~ (post_unp_rows | length) ~ ' (Missing: ' ~ (unp_missing | length) ~ ', New/Changed: ' ~ (unp_added | length) ~ ')'
+              ] if (issu_has_unp | bool) else []
+            )
+            + [
               '└── Diffs',
               '------------------------------------------------------------------------',
               'DIFF - PORTS DOWN AFTER ISSU (' ~ (ports_went_down | length) ~ '):'
@@ -795,6 +871,18 @@
               'DIFF - ROUTES NEW AFTER ISSU (' ~ (routes_added | length) ~ '):'
             ]
             + (([ '  (none)' ] if (routes_added | length == 0) else (routes_added | map('regex_replace', '^', '  + ') | list)))
+            + (
+              [
+                '------------------------------------------------------------------------',
+                'DIFF - UNP/NAC MISSING AFTER ISSU (' ~ (unp_missing | length) ~ '):'
+              ]
+              + (([ '  (none)' ] if (unp_missing | length == 0) else (unp_missing | map('regex_replace', '^', '  - ') | list)))
+              + [
+                'DIFF - UNP/NAC NEW OR CHANGED AFTER ISSU (' ~ (unp_added | length) ~ '):'
+              ]
+              + (([ '  (none)' ] if (unp_added | length == 0) else (unp_added | map('regex_replace', '^', '  + ') | list)))
+              if (issu_has_unp | bool) else []
+            )
             + [
               '========================================================================'
             ]

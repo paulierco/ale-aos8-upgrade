@@ -87,9 +87,16 @@ def find_and_clean_on_shell(sh, explicit_dir, running_dir, scan_all):
             if tl.startswith("issu") and t not in candidates:
                 candidates.append(t)
 
+    # Always check the current chassis' own running directory so we never delete an active
+    # ISSU directory on a slave that hasn't switched back to working yet.
+    local_rd_out = send_cmd(sh, "show running-directory")
+    local_rd_m = re.search(r"Running configuration\s*:\s*([A-Za-z0-9._-]+)", local_rd_out, re.I)
+    local_running_dir = (local_rd_m.group(1).strip() if local_rd_m else (running_dir or "")).lower()
+    active_dirs = {d for d in [(running_dir or "").lower(), local_running_dir] if d}
+
     cleaned = []
     for cand in candidates:
-        if cand.lower() in PROTECTED_DIRS or cand.lower() == (running_dir or "").lower():
+        if cand.lower() in PROTECTED_DIRS or cand.lower() in active_dirs:
             cleaned.append(f"skipped protected/running /flash/{cand}")
             continue
         # Verify candidate contains ISSU/software files (unless it is the exact explicit_dir)
